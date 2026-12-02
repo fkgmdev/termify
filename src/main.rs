@@ -3,6 +3,7 @@ mod art;
 mod auth;
 mod config;
 mod discord;
+mod eq;
 mod lyrics;
 mod mpris;
 mod offline;
@@ -14,7 +15,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::mpsc;
 
-use crate::config::{Config, Paths};
+use crate::config::Paths;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -85,10 +86,13 @@ async fn main() -> Result<()> {
     // Demo and offline modes bypass config validation so the TUI shell can be
     // exercised without credentials or a network connection.
     let config = if cli.demo || cli.offline {
-        Config::default()
+        config::load_optional(&paths).unwrap_or_default()
     } else {
         config::load(&paths)?
     };
+    // One handle is shared by the UI and both playback backends, so toggling
+    // the EQ takes effect immediately on streaming and downloaded audio.
+    let eq = eq::EqHandle::new(config.eq.clone());
 
     match cli.command {
         Some(Command::Auth) => {
@@ -110,7 +114,7 @@ async fn main() -> Result<()> {
                 .context("authenticating for local playback")?;
 
             println!("Connecting to Spotify for local playback...");
-            let local = player::LocalPlayer::connect(&access_token, &config, &paths).await?;
+            let local = player::LocalPlayer::connect(&access_token, &config, &paths, &eq).await?;
             local.play_uri(&uri)?;
             println!("Playing {uri} locally. Press Ctrl-C to stop.");
             tokio::signal::ctrl_c().await?;
@@ -119,7 +123,7 @@ async fn main() -> Result<()> {
             let access_token = auth::playback_access_token(&paths, cli.relogin)
                 .await
                 .context("authenticating for local playback")?;
-            let local = player::LocalPlayer::connect(&access_token, &config, &paths)
+            let local = player::LocalPlayer::connect(&access_token, &config, &paths, &eq)
                 .await
                 .context("connecting to Spotify for local playback")?;
             let mut downloads = offline::DownloadStore::open(&paths.downloads_dir)?;
@@ -198,9 +202,9 @@ async fn main() -> Result<()> {
         }
         None => {
             if cli.demo {
-                run_tui(None, None, &paths, &config, false, false).await?;
+                run_tui(None, None, &paths, &config, &eq, false, false).await?;
             } else if cli.offline {
-                run_tui(None, None, &paths, &config, false, true).await?;
+                run_tui(None, None, &paths, &config, &eq, false, true).await?;
             } else {
                 let spotify = auth::authenticated(&config, &paths, cli.relogin)
                     .await
@@ -210,7 +214,7 @@ async fn main() -> Result<()> {
                     .context("authenticating for local playback")?;
 
                 let player =
-                    match player::LocalPlayer::connect(&access_token, &config, &paths).await {
+                    match player::LocalPlayer::connect(&access_token, &config, &paths, &eq).await {
                         Ok(p) => Some(p),
                         Err(err) => {
                             tracing::warn!("Local playback unavailable: {err}");
@@ -220,7 +224,7 @@ async fn main() -> Result<()> {
                             None
                         }
                     };
-                run_tui(Some(spotify), player, &paths, &config, false, false).await?;
+                run_tui(Some(spotify), player, &paths, &config, &eq, false, false).await?;
             }
         }
     }
@@ -233,6 +237,7 @@ async fn run_tui(
     local_player: Option<player::LocalPlayer>,
     paths: &config::Paths,
     config: &config::Config,
+    eq: &eq::EqHandle,
     demo: bool,
     offline: bool,
 ) -> Result<()> {
@@ -301,6 +306,9 @@ async fn run_tui(
             lyrics_cache_file: Some(paths.lyrics_cache_file.clone()),
             downloads: Some(downloads),
             discord_presence_available: false,
+            eq: Some(eq.clone()),
+            // Demo mode must not modify a real config with its sample state.
+            config_file: (!demo).then(|| paths.config_file.clone()),
         },
     );
     app.set_terminal_size(terminal_size.width, terminal_size.height);

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::Sender;
 
 use crate::art::{self, ArtStatus, CoverArt};
+use crate::eq::{BAND_COUNT, EqHandle, MAX_GAIN_DB, MIN_GAIN_DB};
 use crate::offline::{self, DownloadEntry, DownloadStore, OfflinePlayer};
 
 /// Give a load this long before declaring it stuck. librespot's CDN wait can be
@@ -372,6 +373,11 @@ pub struct AppOptions {
     pub downloads: Option<DownloadStore>,
     /// Whether Discord Rich Presence is configured and can be toggled.
     pub discord_presence_available: bool,
+    /// Shared equalizer state, also held by the audio players.
+    pub eq: Option<EqHandle>,
+    /// Config file updated when equalizer settings change. Tests and demo mode
+    /// leave this unset so they never rewrite a real config.
+    pub config_file: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -549,6 +555,13 @@ pub struct App {
     pub running: bool,
     pub tab: Tab,
     pub show_help: bool,
+    /// Equalizer settings overlay.
+    pub show_eq: bool,
+    /// Selected band in the equalizer overlay.
+    pub eq_cursor: usize,
+    /// Shared with the streaming sink and offline source wrappers.
+    pub eq: EqHandle,
+    config_file: Option<PathBuf>,
     pub search_query: String,
     pub search_active: bool,
     pub list_state: ListState,
@@ -673,6 +686,8 @@ impl App {
                 lyrics_cache_file,
                 downloads: None,
                 discord_presence_available: false,
+                eq: None,
+                config_file: None,
             },
         )
     }
@@ -704,10 +719,16 @@ impl App {
         };
         let art_enabled = art_blocked_reason.is_none();
         let discord_presence_available = options.discord_presence_available;
+        let eq = options.eq.unwrap_or_default();
+        let config_file = options.config_file;
         let mut app = Self {
             running: true,
             tab: Tab::Search,
             show_help: false,
+            show_eq: false,
+            eq_cursor: 0,
+            eq,
+            config_file,
             search_query: String::new(),
             search_active: false,
             list_state,
@@ -2689,6 +2710,11 @@ impl App {
             return Ok(());
         }
 
+        if self.show_eq {
+            self.handle_eq_key(key);
+            return Ok(());
+        }
+
         match key.code {
             KeyCode::Char('q') => self.running = false,
             KeyCode::Char('j') | KeyCode::Down => match self.tab {
@@ -2798,6 +2824,7 @@ impl App {
             KeyCode::Char('s') => self.toggle_shuffle(),
             KeyCode::Char('r') => self.toggle_repeat(),
             KeyCode::Char('c') => self.toggle_art(),
+            KeyCode::Char('e') => self.show_equalizer(),
             KeyCode::Char('P') => self.toggle_discord_presence(),
             KeyCode::Char('a') => self.toggle_auto_scroll(),
             KeyCode::Char('t') => self.toggle_translation(),
@@ -3551,6 +3578,96 @@ impl App {
         };
     }
 
+    fn show_equalizer(&mut self) {
+        self.show_eq = true;
+        self.eq_cursor = self.eq_cursor.min(BAND_COUNT - 1);
+        let settings = self.eq.settings();
+        self.status = format!(
+            "Equalizer {} — x toggle, p preset, j/k band, h/l adjust",
+            if settings.enabled { "on" } else { "off" }
+        );
+    }
+
+    fn close_equalizer(&mut self) {
+        self.show_eq = false;
+        let settings = self.eq.settings();
+        self.status = format!(
+            "Equalizer {} — preset {}",
+            if settings.enabled { "on" } else { "off" },
+            settings.preset.name()
+        );
+    }
+
+    fn handle_eq_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('e') | KeyCode::Char('q') => self.close_equalizer(),
+            KeyCode::Char('x') | KeyCode::Char(' ') => self.toggle_equalizer(),
+            KeyCode::Char('p') | KeyCode::Char(']') => self.cycle_eq_preset(true),
+            KeyCode::Char('P') | KeyCode::Char('[') => self.cycle_eq_preset(false),
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.eq_cursor = (self.eq_cursor + 1).min(BAND_COUNT - 1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.eq_cursor = self.eq_cursor.saturating_sub(1);
+            }
+            KeyCode::Char('g') | KeyCode::Home => self.eq_cursor = 0,
+            KeyCode::Char('G') | KeyCode::End => self.eq_cursor = BAND_COUNT - 1,
+            KeyCode::Char('h') | KeyCode::Left => self.adjust_eq_band(-1.0),
+            KeyCode::Char('l') | KeyCode::Right => self.adjust_eq_band(1.0),
+            KeyCode::Char('0') | KeyCode::Char('r') => self.reset_equalizer(),
+            _ => {}
+        }
+    }
+
+    fn toggle_equalizer(&mut self) {
+        let enabled = self.eq.toggle_enabled();
+        self.persist_eq();
+        self.status = if enabled {
+            "Equalizer on".to_string()
+        } else {
+            "Equalizer off".to_string()
+        };
+    }
+
+    fn cycle_eq_preset(&mut self, forward: bool) {
+        let preset = self.eq.settings().preset.next(forward);
+        self.eq.set_preset(preset);
+        self.persist_eq();
+        self.status = format!("EQ preset: {}", preset.name());
+    }
+
+    fn adjust_eq_band(&mut self, delta_db: f32) {
+        let band = self.eq_cursor.min(BAND_COUNT - 1);
+        self.eq.adjust_band(band, delta_db);
+        let gain = self.eq.settings().gains[band];
+        self.persist_eq();
+        self.status = format!(
+            "EQ {}: {:+.1} dB{}",
+            crate::eq::BANDS[band].1,
+            gain.clamp(MIN_GAIN_DB, MAX_GAIN_DB),
+            if self.eq.settings().enabled {
+                ""
+            } else {
+                " (EQ is off — press x)"
+            }
+        );
+    }
+
+    fn reset_equalizer(&mut self) {
+        self.eq.reset_bands();
+        self.persist_eq();
+        self.status = "EQ reset to Flat".to_string();
+    }
+
+    fn persist_eq(&self) {
+        let Some(path) = &self.config_file else {
+            return;
+        };
+        if let Err(err) = crate::config::save_eq(path, &self.eq.settings()) {
+            tracing::warn!("Could not save equalizer settings: {err:#}");
+        }
+    }
+
     /// Start a background fetch for the selected track's cover art. Repeated
     /// selections of the same track do not restart a load or replace a ready
     /// image.
@@ -4062,7 +4179,7 @@ impl App {
         if let Some(entry) = self.downloads.get(&track.uri).cloned() {
             let path = self.downloads.audio_path(&entry);
             if self.offline_player.is_none() {
-                match OfflinePlayer::new() {
+                match OfflinePlayer::new(self.eq.clone()) {
                     Ok(player) => self.offline_player = Some(player),
                     Err(err) if self.player.is_some() => {
                         tracing::warn!("No local audio device; streaming instead: {err:#}");
@@ -5162,6 +5279,8 @@ mod tests {
                 lyrics_cache_file: None,
                 downloads: Some(store),
                 discord_presence_available: false,
+                eq: None,
+                config_file: None,
             },
         );
         (app, dir)
@@ -5730,5 +5849,65 @@ mod tests {
             app.now_playing.as_ref().unwrap().position,
             Duration::from_secs(3)
         );
+    }
+
+    #[test]
+    fn eq_overlay_changes_presets_bands_and_persists_without_touching_other_keys() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "termify-app-eq-{}-{nanos}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "client_id = \"client\"\nvolume = 42\n").expect("write config");
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let mut app = App::new_with_options(
+            tx,
+            Picker::halfblocks(),
+            None,
+            AppOptions {
+                lyrics_cache_file: None,
+                downloads: None,
+                discord_presence_available: false,
+                eq: None,
+                config_file: Some(path.clone()),
+            },
+        );
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.show_eq);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.eq.settings().preset, crate::eq::EqPreset::BassBoost);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.eq.settings().enabled);
+
+        // Move to the 62 Hz band and raise it by 1 dB.
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
+            .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE))
+            .unwrap();
+        let settings = app.eq.settings();
+        assert_eq!(settings.preset, crate::eq::EqPreset::Custom);
+        assert!((settings.gains[1] - 6.0).abs() < f32::EPSILON);
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .unwrap();
+        assert!(!app.show_eq);
+
+        let contents = std::fs::read_to_string(&path).expect("read config");
+        let config: crate::config::Config = toml::from_str(&contents).expect("parse config");
+        assert_eq!(config.client_id, "client");
+        assert_eq!(config.volume, 42);
+        assert!(config.eq.enabled);
+        assert_eq!(config.eq.preset, crate::eq::EqPreset::Custom);
+        assert!((config.eq.gains[1] - 6.0).abs() < f32::EPSILON);
+        let _ = std::fs::remove_file(&path);
     }
 }

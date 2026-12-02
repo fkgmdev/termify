@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::time::sleep;
 
+use crate::eq::{EqHandle, EqSource};
 use crate::ui::Track;
 
 /// Version 2 adds downloaded-playlist and downloaded-album memberships. Version
@@ -559,15 +560,17 @@ pub struct OfflinePlayer {
     // Must outlive the sink, otherwise cpal shuts the device down mid-song.
     _stream: OutputStream,
     sink: Sink,
+    eq: EqHandle,
 }
 
 impl OfflinePlayer {
-    pub fn new() -> Result<Self> {
+    pub fn new(eq: EqHandle) -> Result<Self> {
         let stream = OutputStreamBuilder::open_default_stream().context("opening audio device")?;
         let sink = Sink::connect_new(stream.mixer());
         Ok(Self {
             _stream: stream,
             sink,
+            eq,
         })
     }
 
@@ -580,7 +583,7 @@ impl OfflinePlayer {
             .with_context(|| format!("opening downloaded audio {}", path.display()))?;
         let decoder = Decoder::new(BufReader::new(file))
             .with_context(|| format!("decoding downloaded audio {}", path.display()))?;
-        self.sink.append(decoder);
+        self.sink.append(EqSource::new(decoder, self.eq.clone()));
         if !position.is_zero() && self.sink.try_seek(position).is_err() {
             tracing::warn!("Offline seek failed for {}", path.display());
         }

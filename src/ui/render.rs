@@ -7,6 +7,7 @@ use ratatui_image::protocol::Protocol;
 
 use super::app::{App, RepeatMode, Tab, format_duration, lyric_scroll_offset};
 use crate::art::{self, CoverArt};
+use crate::eq::{BANDS, MAX_GAIN_DB, MIN_GAIN_DB};
 
 const CYAN: Color = Color::Cyan;
 const YELLOW: Color = Color::Yellow;
@@ -31,6 +32,9 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     if app.show_help {
         render_help(frame, frame.area());
+    }
+    if app.show_eq {
+        render_equalizer(frame, frame.area(), app);
     }
     if app.playlist_picker.is_some() {
         render_playlist_picker(frame, frame.area(), app);
@@ -1097,6 +1101,8 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         Span::raw("seek"),
         Span::styled(" [+/-] ", Style::default().fg(YELLOW)),
         Span::raw("vol"),
+        Span::styled(" [e] ", Style::default().fg(YELLOW)),
+        Span::raw("eq"),
         Span::styled(" [/] ", Style::default().fg(YELLOW)),
         Span::raw(match app.tab {
             Tab::Albums => "search albums",
@@ -1240,6 +1246,88 @@ fn render_prompt(frame: &mut Frame, area: Rect, app: &App) {
     Widget::render(widget, popup, frame.buffer_mut());
 }
 
+/// Centered equalizer overlay: preset, ten gain bands and their keybindings.
+fn render_equalizer(frame: &mut Frame, area: Rect, app: &App) {
+    let settings = app.eq.settings();
+    let popup_width = area.width.min(68);
+    let popup_height = area.height.min(21);
+    let x = (area.width.saturating_sub(popup_width)) / 2;
+    let y = (area.height.saturating_sub(popup_height)) / 2;
+    let popup = Rect::new(x, y, popup_width, popup_height);
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(" Equalizer ", Style::default().fg(CYAN).bold()),
+            Span::styled(
+                if settings.enabled { "ON" } else { "OFF" },
+                Style::default()
+                    .fg(if settings.enabled { YELLOW } else { DARK_GRAY })
+                    .bold(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(" Preset: ", Style::default().fg(GRAY)),
+            Span::styled(settings.preset.name(), Style::default().fg(YELLOW).bold()),
+            Span::styled("   p/P cycle", Style::default().fg(DARK_GRAY)),
+        ]),
+        Line::from(""),
+    ];
+
+    for (index, (_, label)) in BANDS.iter().enumerate() {
+        let gain = settings.gains.get(index).copied().unwrap_or(0.0);
+        let selected = index == app.eq_cursor;
+        let style = if selected {
+            Style::default().fg(Color::Black).bg(CYAN)
+        } else {
+            Style::default().fg(WHITE)
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                " {} {:>7}  {} {:+.1} dB",
+                if selected { ">" } else { " " },
+                label,
+                eq_gain_bar(gain),
+                gain
+            ),
+            style,
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        " x toggle · j/k band · h/l adjust · 0 reset · Esc close ",
+        Style::default().fg(DARK_GRAY),
+    )));
+
+    let widget = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Equalizer ")
+            .style(Style::default().fg(WHITE)),
+    );
+    frame.render_widget(ratatui::widgets::Clear, popup);
+    Widget::render(widget, popup, frame.buffer_mut());
+}
+
+/// A centered +/−12 dB meter with a zero mark in the middle.
+fn eq_gain_bar(gain: f32) -> String {
+    const WIDTH: usize = 21;
+    let center = WIDTH / 2;
+    let offset = ((f64::from(gain.clamp(MIN_GAIN_DB, MAX_GAIN_DB)) / f64::from(MAX_GAIN_DB))
+        .clamp(-1.0, 1.0)
+        * center as f64)
+        .round() as i32;
+    let start = (center as i32 + offset.min(0)) as usize;
+    let end = (center as i32 + offset.max(0)) as usize;
+
+    let mut cells = ['·'; WIDTH];
+    cells[center] = '|';
+    for cell in cells.iter_mut().take(end + 1).skip(start) {
+        *cell = '█';
+    }
+    cells.into_iter().collect()
+}
+
 fn render_help(frame: &mut Frame, area: Rect) {
     let popup_width = area.width.min(64);
     let popup_height = area.height.min(42);
@@ -1264,6 +1352,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from("  n / p       Next / previous track"),
         Line::from("  ← / →       Seek back / forward 5s"),
         Line::from("  + / -       Volume up / down"),
+        Line::from("  e           Equalizer settings and presets"),
         Line::from("  l           Lyrics tab"),
         Line::from("  Q           Queue tab"),
         Line::from("  o           Offline / downloads tab"),
@@ -1623,5 +1712,23 @@ mod tests {
         let text = buffer_text(&terminal);
         assert!(text.contains("Contextual search (tracks / albums / artists)"));
         assert!(text.contains("Download track / playlist / album"));
+    }
+
+    #[test]
+    fn equalizer_overlay_renders_preset_and_bands() {
+        let mut app = test_app();
+        app.art_enabled = false;
+        app.eq.set_preset(crate::eq::EqPreset::Rock);
+        app.eq.set_enabled(true);
+        app.show_eq = true;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| render(frame, &app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Equalizer"));
+        assert!(text.contains("Rock"));
+        assert!(text.contains("31 Hz"));
+        assert!(text.contains("16 kHz"));
+        assert!(text.contains("x toggle"));
     }
 }

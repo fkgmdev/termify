@@ -23,6 +23,10 @@ library, play music, and read synced lyrics, all from the terminal.
 - Playlist details: owner, public/collaborative status, contributors and the
   user who added each track (from Spotify's per-item `added_by` field)
 - Playback controls: play/pause, next/prev, seek, volume, end-of-track auto-advance
+- 10-band equalizer for both streaming and downloaded audio, with built-in
+  presets (Flat, Bass Boost, Treble Boost, Vocal, Rock, Pop, Jazz, Classical,
+  Electronic) and per-band adjustment. Press `e` to open it; settings persist in
+  `config.toml`
 - Repeat modes (`r`): off, playlist and one. Playlist repeat restarts the whole
   playlist when its last track ends, using the current shuffle order, and is
   exposed as MPRIS `Loop_Status` on Linux
@@ -114,6 +118,9 @@ Spotify devices (see [Spotify stats and other devices](#spotify-stats-and-other-
    discord_client_id = "123456789012345678" # optional, for Rich Presence
    ```
 
+   Equalizer changes made with `e` are saved under `[eq]` in this file; you do
+   not need to edit that section by hand.
+
 3. Authenticate:
 
    ```bash
@@ -162,6 +169,7 @@ termify --relogin       # force re-login for both Web API and playback
 | `n` / `p` | Next / previous track |
 | `←` / `→` | Seek −5s / +5s |
 | `+` / `-` | Volume up / down |
+| `e` | Equalizer overlay: `x` toggle, `p`/`P` preset, `j`/`k` band, `h`/`l` gain, `0` reset |
 | `l` | Lyrics tab |
 | `Q` | Queue tab |
 | `o` | Offline / downloads tab |
@@ -477,6 +485,7 @@ src/
   auth.rs     # PKCE + device-pairing flows, token caches + refresh
   api.rs      # rspotify wrapper (track/album/artist search, playlist details/edits, liked songs)
   player.rs   # librespot session, Player, mixer, playback controls
+  eq.rs       # shared 10-band equalizer, presets, streaming sink + rodio source wrappers
   offline.rs  # download/decrypt audio, v2 index with playlist/album groups, rodio playback
   lyrics.rs   # LRCLIB client, LRC parser, language preference, translation, disk cache
   mpris.rs    # MPRIS D-Bus player and shared media-state/types

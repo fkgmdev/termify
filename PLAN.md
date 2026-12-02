@@ -18,6 +18,7 @@ or decisions change.
 | UI | `ratatui` 0.30 + `crossterm` 0.29 |
 | Runtime | `tokio` (multi-thread), single `mpsc` Action channel into `App` |
 | Audio backend | librespot-playback with rodio/ALSA (`SoftMixer` for volume) |
+| Equalizer | Shared 10-band graphic EQ (`eq.rs`) wrapping the librespot sink for streaming and the rodio decoder for downloads. One `EqHandle` lets changes apply live; presets cover Flat, Bass Boost, Treble Boost, Vocal, Rock, Pop, Jazz, Classical and Electronic, with manual bands stored as `Custom`. Settings persist under `[eq]` in `config.toml` |
 | Progress | Online progress extrapolates from an `Instant` anchored on librespot `Playing`/`Paused`/`PositionCorrection`/`PositionChanged`/`Seeked` events; the 250 ms tick only redraws. Events for a stale track URI are ignored. Offline progress comes from the rodio sink and failed seeks are reported |
 | Offline | Download through the authenticated librespot session (`librespot-audio`/`librespot-metadata`), store decrypted Ogg Vorbis/MP3 in `cache/downloads`, index in v2 `downloads.json` with playlist/album memberships and an optional saved cover; `d` saves one track, a whole playlist from the Playlists tab, or a whole album from the Albums tab; downloads also save cover art and lyrics/translations when available; Offline tab can replay a whole saved album or playlist, single tracks play with rodio, saved copies are preferred online, and `--offline` works with no login/network. Audio keys are retried with backoff, never assumed missing, and files are decoder-verified before indexing; lower-quality formats are tried before failure, and full error chains go to `downloads/download-errors.log` plus a short Offline-tab history. A `termify download <uri>` CLI subcommand prints the full chain without the TUI |
 | Lyrics | LRCLIB (line-synced, no key) primary, original-language entry preferred; English translation via Google's public endpoint on demand. Cached in-memory by track URI and persisted to v2 `lyrics.json` (including "no lyrics" results and translations saved for downloaded tracks). Genius unsynced fallback deferred to polish |
@@ -42,6 +43,7 @@ src/
   auth.rs            # PKCE + device-pairing flows, token caches + refresh
   api.rs             # rspotify wrapper (track/album/artist search and details, playlist edits, liked songs)
   player.rs          # librespot Session + Player, playback controls, events
+  eq.rs              # shared 10-band equalizer, presets, sink/source wrappers
   offline.rs         # download/decrypt audio + assets, v2 index with playlist/album groups, rodio playback
   lyrics.rs          # LRCLIB client, LRC parser, language preference, translation, v2 disk cache with translations
   mpris.rs           # MPRIS D-Bus server + shared media-state/types
@@ -290,6 +292,10 @@ sink's actual position.
       queue. Streaming uses a 5 s assumed ping, 10 s read-ahead and a 6x
       prefetch factor for high-latency links, and the noisy MP3 demuxer warning
       is demoted below the default log level
+- [x] Added a shared 10-band equalizer with presets and a live `e` overlay.
+      Streaming wraps librespot's sink, downloaded files wrap the rodio decoder,
+      both read the same versioned `EqHandle`, and changes persist under `[eq]`
+      without rewriting unrelated config keys
 - [ ] Verify one real Premium download and `--offline` playback with user credentials
 
 ## Deferred (not in v1)

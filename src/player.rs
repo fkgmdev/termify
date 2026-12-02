@@ -17,6 +17,7 @@ use librespot_playback::mixer::{Mixer, MixerConfig};
 use librespot_playback::player::{Player, PlayerEventChannel};
 
 use crate::config::{Config, Paths};
+use crate::eq::{EqHandle, EqSink};
 
 /// librespot's default `Bitrate160` format order. The key preflight must ask for
 /// the same file ID the player itself will pick, or a successful check would not
@@ -76,7 +77,12 @@ pub struct LocalPlayer {
 impl LocalPlayer {
     /// Connect a librespot session using the Web API access token. This is the
     /// go/no-go point for the whole local-playback approach.
-    pub async fn connect(access_token: &str, config: &Config, paths: &Paths) -> Result<Self> {
+    pub async fn connect(
+        access_token: &str,
+        config: &Config,
+        paths: &Paths,
+        eq: &EqHandle,
+    ) -> Result<Self> {
         // librespot's login5/keymaster exchange needs its built-in desktop client
         // ID for audio keys; the custom ID is only for OAuth and the Web API.
         let session_config = SessionConfig {
@@ -101,6 +107,7 @@ impl LocalPlayer {
 
         let sink_builder = audio_backend::find(Some(config.audio_backend.clone()))
             .with_context(|| format!("unknown audio backend '{}'", config.audio_backend))?;
+        let sink_eq = eq.clone();
         let player = Player::new(
             PlayerConfig {
                 // Ask librespot for periodic authoritative positions so a
@@ -110,7 +117,10 @@ impl LocalPlayer {
             },
             session.clone(),
             mixer.clone().get_soft_volume(),
-            move || sink_builder(None, AudioFormat::default()),
+            move || {
+                let sink = sink_builder(None, AudioFormat::default());
+                Box::new(EqSink::new(sink, sink_eq.clone()))
+            },
         );
 
         Ok(Self {

@@ -1,8 +1,10 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+
+use crate::eq::EqSettings;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -26,6 +28,11 @@ pub struct Config {
     /// stays disabled when this is empty.
     #[serde(default)]
     pub discord_client_id: String,
+
+    /// Playback equalizer. Disabled by default so existing installs keep their
+    /// current sound until the user turns it on.
+    #[serde(default)]
+    pub eq: EqSettings,
 }
 
 fn default_redirect_uri() -> String {
@@ -48,6 +55,7 @@ impl Default for Config {
             volume: default_volume(),
             audio_backend: default_backend(),
             discord_client_id: String::new(),
+            eq: EqSettings::default(),
         }
     }
 }
@@ -148,27 +156,43 @@ impl Paths {
     }
 }
 
-pub fn load(paths: &Paths) -> Result<Config> {
-    paths.ensure_dirs()?;
-
-    let mut config = if paths.config_file.exists() {
+fn read_config(paths: &Paths, write_default: bool) -> Result<Config> {
+    if paths.config_file.exists() {
         let contents = std::fs::read_to_string(&paths.config_file)
             .with_context(|| format!("reading {}", paths.config_file.display()))?;
         toml::from_str::<Config>(&contents)
-            .with_context(|| format!("parsing {}", paths.config_file.display()))?
-    } else {
+            .with_context(|| format!("parsing {}", paths.config_file.display()))
+    } else if write_default {
+        paths.ensure_dirs()?;
         let config = Config::default();
         let contents = toml::to_string_pretty(&config)?;
         std::fs::write(&paths.config_file, contents)
             .with_context(|| format!("writing {}", paths.config_file.display()))?;
-        config
-    };
-
-    if let Ok(id) = std::env::var("SPOTIFY_CLIENT_ID") {
-        if !id.trim().is_empty() {
-            config.client_id = id.trim().to_string();
-        }
+        Ok(config)
+    } else {
+        Ok(Config::default())
     }
+}
+
+fn apply_environment(config: &mut Config) {
+    let id = std::env::var("SPOTIFY_CLIENT_ID").unwrap_or_default();
+    if !id.trim().is_empty() {
+        config.client_id = id.trim().to_string();
+    }
+}
+
+fn validate(config: &mut Config) -> Result<()> {
+    if config.volume > 100 {
+        bail!("config.volume must be between 0 and 100");
+    }
+    config.eq = std::mem::take(&mut config.eq).normalized();
+    Ok(())
+}
+
+pub fn load(paths: &Paths) -> Result<Config> {
+    let mut config = read_config(paths, true)?;
+    apply_environment(&mut config);
+    validate(&mut config)?;
 
     if config.client_id.trim().is_empty() {
         bail!(
@@ -181,17 +205,58 @@ pub fn load(paths: &Paths) -> Result<Config> {
         );
     }
 
-    if config.volume > 100 {
-        bail!("config.volume must be between 0 and 100");
-    }
-
     Ok(config)
+}
+
+/// Load settings for modes that do not require a Web API login (`--offline`,
+/// `--demo`). Missing config files fall back to defaults without being written.
+pub fn load_optional(paths: &Paths) -> Result<Config> {
+    let mut config = read_config(paths, false)?;
+    apply_environment(&mut config);
+    validate(&mut config)?;
+    Ok(config)
+}
+
+/// Persist only the equalizer section, keeping unrelated keys and any fields
+/// added by newer versions intact.
+pub fn save_eq(path: &Path, eq: &EqSettings) -> Result<()> {
+    let mut root = if path.exists() {
+        let contents =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        if contents.trim().is_empty() {
+            toml::Value::Table(toml::map::Map::new())
+        } else {
+            toml::from_str::<toml::Value>(&contents)
+                .with_context(|| format!("parsing {}", path.display()))?
+        }
+    } else {
+        toml::Value::Table(toml::map::Map::new())
+    };
+    let table = root
+        .as_table_mut()
+        .context("config file root is not a TOML table")?;
+    table.insert(
+        "eq".to_string(),
+        toml::Value::try_from(eq).context("encoding equalizer settings")?,
+    );
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let contents = toml::to_string_pretty(&root)?;
+    // The overlay writes on every keypress, so write-then-rename to avoid
+    // leaving a partially written config behind if the process is interrupted.
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, contents).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eq::EqPreset;
     use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn absolute_env_paths_only_accept_absolute_paths() {
@@ -230,5 +295,45 @@ mod tests {
             cache.join("downloads"),
             Path::new("cache/termify/downloads")
         );
+    }
+
+    #[test]
+    fn old_configs_get_default_equalizer_settings() {
+        let config: Config = toml::from_str("client_id = \"client\"\nvolume = 30\n").unwrap();
+        assert_eq!(config.eq, EqSettings::default());
+        assert!(!config.eq.enabled);
+        assert_eq!(config.eq.preset, EqPreset::Flat);
+    }
+
+    #[test]
+    fn saving_eq_preserves_unrelated_config_keys() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "termify-eq-config-{}-{nanos}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "client_id = \"client\"\nvolume = 42\naudio_backend = \"rodio\"\n",
+        )
+        .expect("write config");
+
+        let eq = EqSettings {
+            enabled: true,
+            preset: EqPreset::Rock,
+            gains: EqPreset::Rock.gains().to_vec(),
+        };
+        save_eq(&path, &eq).expect("save eq");
+
+        let contents = std::fs::read_to_string(&path).expect("read config");
+        let parsed: Config = toml::from_str(&contents).expect("parse config");
+        assert_eq!(parsed.client_id, "client");
+        assert_eq!(parsed.volume, 42);
+        assert_eq!(parsed.audio_backend, "rodio");
+        assert_eq!(parsed.eq, eq);
+        let _ = std::fs::remove_file(&path);
     }
 }
