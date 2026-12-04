@@ -15,7 +15,7 @@ use librespot_playback::config::{AudioFormat, PlayerConfig};
 use librespot_playback::mixer::softmixer::SoftMixer;
 use librespot_playback::mixer::{Mixer, MixerConfig};
 use librespot_playback::player::{Player, PlayerEvent, PlayerEventChannel};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{RwLock, mpsc};
 use tokio::time;
 
 use crate::config::{Config, Paths};
@@ -37,7 +37,10 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn reconnect_delay(failed_attempts: u32) -> Duration {
-    Duration::from_secs(2u64.saturating_pow(failed_attempts.saturating_sub(1)).min(30))
+    Duration::from_secs(
+        2u64.saturating_pow(failed_attempts.saturating_sub(1))
+            .min(30),
+    )
 }
 
 /// Check that Spotify will actually give us an audio key before asking
@@ -370,10 +373,14 @@ async fn run_worker(mut worker: Worker) {
                 let forward = match &event {
                     PlayerEvent::Playing { track_id, .. } => {
                         loading.take_if(|(uri, ..)| uri == track_id);
+                        // Audio is flowing again (possibly after a transparent
+                        // retry), so a later Play must not re-issue the load.
+                        load_failed = false;
                         true
                     }
                     PlayerEvent::Paused { track_id, .. } => {
                         loading.take_if(|(uri, ..)| uri == track_id);
+                        load_failed = false;
                         true
                     }
                     PlayerEvent::EndOfTrack { track_id, .. } => {

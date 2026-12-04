@@ -114,7 +114,8 @@ async fn main() -> Result<()> {
                 .context("authenticating for local playback")?;
 
             println!("Connecting to Spotify for local playback...");
-            let (local, mut events) = player::LocalPlayer::connect(&access_token, &config, &paths, &eq).await?;
+            let (local, mut events) =
+                player::LocalPlayer::connect(&access_token, &config, &paths, &eq).await?;
             local.play_uri(&uri)?;
             println!("Playing {uri} locally. Press Ctrl-C to stop.");
             tokio::select! {
@@ -130,9 +131,10 @@ async fn main() -> Result<()> {
             let access_token = auth::playback_access_token(&paths, cli.relogin)
                 .await
                 .context("authenticating for local playback")?;
-            let (local, _events) = player::LocalPlayer::connect(&access_token, &config, &paths, &eq)
-                .await
-                .context("connecting to Spotify for local playback")?;
+            let (local, _events) =
+                player::LocalPlayer::connect(&access_token, &config, &paths, &eq)
+                    .await
+                    .context("connecting to Spotify for local playback")?;
             let mut downloads = offline::DownloadStore::open(&paths.downloads_dir)?;
             let track = crate::ui::Track {
                 title: uri.clone(),
@@ -145,13 +147,8 @@ async fn main() -> Result<()> {
             };
             let assets = offline::DownloadAssets::new(Some(paths.lyrics_cache_file.clone()));
             let session = local.session().await;
-            match offline::download_track_with_assets(
-                &session,
-                &track,
-                downloads.dir(),
-                &assets,
-            )
-            .await
+            match offline::download_track_with_assets(&session, &track, downloads.dir(), &assets)
+                .await
             {
                 Ok(entry) => {
                     let size = entry.size;
@@ -242,7 +239,10 @@ async fn main() -> Result<()> {
 
 async fn run_tui(
     spotify: Option<rspotify::AuthCodePkceSpotify>,
-    local_player: Option<(player::LocalPlayer, tokio::sync::mpsc::UnboundedReceiver<librespot_playback::player::PlayerEvent>)>,
+    local_player: Option<(
+        player::LocalPlayer,
+        tokio::sync::mpsc::UnboundedReceiver<librespot_playback::player::PlayerEvent>,
+    )>,
     paths: &config::Paths,
     config: &config::Config,
     eq: &eq::EqHandle,
@@ -425,7 +425,9 @@ async fn run_tui(
                         play_request_id,
                         track_uri: track_uri(&track_id),
                     }),
-                    PlayerEvent::TimeToPreloadNextTrack { .. } => Some(ui::Action::PreloadNextTrack),
+                    PlayerEvent::TimeToPreloadNextTrack { .. } => {
+                        Some(ui::Action::PreloadNextTrack)
+                    }
                     _ => None,
                 };
                 if let Some(action) = action {

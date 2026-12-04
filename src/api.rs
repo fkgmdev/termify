@@ -389,22 +389,6 @@ pub async fn current_user_playlists_page(
     Ok((items, total))
 }
 
-/// Fetch the current user's playlists (all pages).
-pub async fn current_user_playlists(client: &AuthCodePkceSpotify) -> Result<Vec<Playlist>> {
-    let mut playlists = Vec::new();
-    let mut offset = 0u32;
-    loop {
-        let (mut page, total) = current_user_playlists_page(client, offset, 50).await?;
-        let count = page.len() as u32;
-        playlists.append(&mut page);
-        offset += count;
-        if offset >= total || count == 0 {
-            break;
-        }
-    }
-    Ok(playlists)
-}
-
 /// Fetch full details and all tracks of a playlist by its raw ID or URI.
 /// Tracks are fetched page-by-page (100 items each) for speed/correctness on large playlists.
 pub async fn playlist_details(
@@ -464,9 +448,10 @@ pub async fn playlist_details(
             }
             if let Some(playable) = item.item.as_ref() {
                 if let Some(mut track) = track_from_playable(playable) {
-                    track.added_by = item.added_by.as_ref().and_then(|u| {
-                        labels.get(u.id.id()).cloned().or_else(|| display_name(u))
-                    });
+                    track.added_by = item
+                        .added_by
+                        .as_ref()
+                        .and_then(|u| labels.get(u.id.id()).cloned().or_else(|| display_name(u)));
                     tracks.push(track);
                 }
             }

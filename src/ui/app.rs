@@ -404,7 +404,6 @@ pub enum Action {
     /// Artist metadata plus their albums (the deprecated top-tracks endpoint
     /// is deliberately not used).
     ArtistDetailsLoaded(Result<(Artist, Vec<Album>), String>),
-    PlaylistsLoaded(Result<Vec<Playlist>, String>),
     PlaylistsPageLoaded {
         offset: u32,
         result: Result<(Vec<Playlist>, u32), String>,
@@ -1708,10 +1707,17 @@ impl App {
 
     /// librespot events can arrive after the user already skipped tracks. The
     /// play request ID distinguishes two loads of the same URI (repeat-one).
+    ///
+    /// IDs are generated monotonically, and librespot assigns a fresh one to
+    /// every load — including the worker's own transparent retries and
+    /// reconnects. A newer ID therefore supersedes the tracked one; rejecting
+    /// it would ignore the very `Playing` event that ends the load watchdog and
+    /// leaves playback stuck in a retry loop. Only events from an older request
+    /// are stale.
     fn player_event_matches(&self, track_uri: &Option<String>, play_request_id: u64) -> bool {
         if self
             .active_play_request
-            .is_some_and(|active| active != play_request_id)
+            .is_some_and(|active| play_request_id < active)
         {
             return false;
         }
@@ -1742,7 +1748,15 @@ impl App {
         self.play_generation = self.play_generation.wrapping_add(1);
         let generation = self.play_generation;
         self.needs_reload = false;
-        self.load_started = Some(Instant::now());
+        // The fast path issues its load below, so the watchdog starts now. The
+        // preflight path only arms it once the load command is actually sent in
+        // `StartOnlinePlayback`, otherwise a slow key check trips the watchdog
+        // while no load is even in flight.
+        self.load_started = if preflight {
+            None
+        } else {
+            Some(Instant::now())
+        };
         let uri = uri.to_string();
         let position_ms = position.as_millis().min(u128::from(u32::MAX)) as u32;
 
@@ -1790,20 +1804,33 @@ impl App {
     /// retry once. Without this, librespot sits in `Loading` with a terminated
     /// loader while the UI keeps showing a playing track forever.
     fn playback_failed(&mut self, message: String, retry: bool) {
+        let now = Instant::now();
+        // Retry from where playback actually was, not from the start. If the
+        // load never produced audio the anchor is absent and the track's own
+        // position (the requested start point) is used instead.
+        let resume_position = self.now_playing.as_ref().map_or(Duration::ZERO, |np| {
+            self.anchored_position(now).unwrap_or(np.position)
+        });
+        // Remember whether the user wanted sound. A watchdog failure happens
+        // mid-playback, so a retry must keep playing; a failure after the user
+        // paused must stay paused.
+        let intended_playing = self.now_playing.as_ref().is_some_and(|np| np.playing);
         self.load_started = None;
         self.position_anchor = None;
         if let Some(np) = &mut self.now_playing {
             np.playing = false;
+            np.position = resume_position;
         }
         if let Some(player) = &self.player {
             player.stop();
         }
         if retry && self.load_attempts < MAX_LOAD_ATTEMPTS {
             self.load_attempts += 1;
-            if let Some(np) = &self.now_playing {
+            if let Some(np) = &mut self.now_playing {
                 let uri = np.track.uri.clone();
+                np.playing = intended_playing;
                 // Use preflight on retries to avoid the known encrypted-audio stall.
-                self.start_online_load_with_preflight(&uri, Duration::ZERO);
+                self.start_online_load_with_preflight(&uri, resume_position);
             }
             self.status = format!(
                 "{message} — retrying ({}/{MAX_LOAD_ATTEMPTS})",
@@ -1975,26 +2002,6 @@ impl App {
                     Err(err) => self.set_error(err),
                 }
             }
-            Action::PlaylistsLoaded(result) => {
-                self.loading = false;
-                match result {
-                    Ok(playlists) => {
-                        self.playlists = playlists
-                            .into_iter()
-                            .map(|mut playlist| {
-                                if let Some(draft) = self.playlist_drafts.get(&playlist.id) {
-                                    playlist.name = draft.name.clone();
-                                    playlist.track_count = Some(draft.tracks.len() as u32);
-                                }
-                                playlist
-                            })
-                            .collect();
-                        self.status = format!("Loaded {} playlists", self.playlists.len());
-                        self.load_selected_playlist_cover();
-                    }
-                    Err(err) => self.set_error(err),
-                }
-            }
             Action::PlaylistsPageLoaded { offset, result } => {
                 match result {
                     Ok((mut playlists, total)) => {
@@ -2011,9 +2018,7 @@ impl App {
                             let existing: std::collections::HashSet<String> =
                                 self.playlists.iter().map(|p| p.id.clone()).collect();
                             self.playlists.extend(
-                                playlists
-                                    .into_iter()
-                                    .filter(|p| !existing.contains(&p.id)),
+                                playlists.into_iter().filter(|p| !existing.contains(&p.id)),
                             );
                         }
                         let loaded = self.playlists.len() as u32;
@@ -2034,7 +2039,10 @@ impl App {
                             self.set_error(err);
                         } else {
                             self.loading = false;
-                            self.status = format!("Loaded {} playlists (some pages failed: {err})", self.playlists.len());
+                            self.status = format!(
+                                "Loaded {} playlists (some pages failed: {err})",
+                                self.playlists.len()
+                            );
                         }
                     }
                 }
@@ -2490,7 +2498,11 @@ impl App {
                             player.play_uri_at_paused(&uri, position_ms)
                         };
                         match result {
-                            Ok(()) => self.status = format!("Starting audio: {uri}"),
+                            Ok(()) => {
+                                // The load is now in flight; arm the watchdog.
+                                self.load_started = Some(Instant::now());
+                                self.status = format!("Starting audio: {uri}");
+                            }
                             Err(err) => {
                                 self.playback_failed(
                                     format!("Could not start playback: {err:#}"),
@@ -4183,11 +4195,13 @@ impl App {
         }
         let pos = order
             .iter()
-            .position(|&index| Some(index) == {
-                if self.tab == Tab::Downloads {
-                    Some(self.offline_track_index)
-                } else {
-                    self.list_state.selected()
+            .position(|&index| {
+                Some(index) == {
+                    if self.tab == Tab::Downloads {
+                        Some(self.offline_track_index)
+                    } else {
+                        self.list_state.selected()
+                    }
                 }
             })
             .unwrap_or(0);
@@ -4199,7 +4213,9 @@ impl App {
         if at_last && self.repeat == RepeatMode::One {
             return self.now_playing.as_ref().map(|np| np.track.clone());
         }
-        order.get(next).and_then(|&idx| self.tracks.get(idx).cloned())
+        order
+            .get(next)
+            .and_then(|&idx| self.tracks.get(idx).cloned())
     }
 
     fn preload_next_track(&self) {
@@ -4207,8 +4223,14 @@ impl App {
             return;
         }
         let Some(player) = &self.player else { return };
-        let Some(next) = self.next_track_in_queue() else { return };
-        if self.now_playing.as_ref().is_some_and(|np| np.track.uri == next.uri) {
+        let Some(next) = self.next_track_in_queue() else {
+            return;
+        };
+        if self
+            .now_playing
+            .as_ref()
+            .is_some_and(|np| np.track.uri == next.uri)
+        {
             return;
         }
         if let Err(err) = player.preload_uri(&next.uri) {
@@ -4393,7 +4415,9 @@ impl App {
             let result = crate::api::search_albums(&client, &query)
                 .await
                 .map_err(|err| format!("{err:#}"));
-            let _ = tx.send(Action::AlbumSearchResults { request_id, result }).await;
+            let _ = tx
+                .send(Action::AlbumSearchResults { request_id, result })
+                .await;
         });
     }
 
@@ -4408,7 +4432,9 @@ impl App {
             let result = crate::api::search_artists(&client, &query)
                 .await
                 .map_err(|err| format!("{err:#}"));
-            let _ = tx.send(Action::ArtistSearchResults { request_id, result }).await;
+            let _ = tx
+                .send(Action::ArtistSearchResults { request_id, result })
+                .await;
         });
     }
 
@@ -4469,8 +4495,6 @@ impl App {
                 .await;
         });
     }
-
-
 
     pub fn load_playlist_tracks(&self, playlist_id: String) {
         let Some(client) = self.api_client.clone() else {
@@ -5274,7 +5298,8 @@ mod tests {
                 track_uri: Some(uri.clone()),
             })
             .unwrap();
-            assert!(!app.now_playing.as_ref().unwrap().playing);
+            // The retry keeps the playback intent so audio resumes by itself.
+            assert!(app.now_playing.as_ref().unwrap().playing);
             assert_eq!(app.load_attempts, attempt);
             assert!(app.status.contains("retrying"));
         }
@@ -5284,6 +5309,7 @@ mod tests {
             track_uri: Some(uri),
         })
         .unwrap();
+        assert!(!app.now_playing.as_ref().unwrap().playing);
         assert!(app.needs_reload);
         assert!(app.error.is_some());
         assert_eq!(app.load_attempts, MAX_LOAD_ATTEMPTS);
@@ -5311,13 +5337,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn newer_play_request_supersedes_worker_retry_id() {
+        let mut app = playing_app_at(0);
+        app.active_play_request = Some(1);
+        app.load_started = Some(Instant::now());
+        let uri = app.now_playing.as_ref().unwrap().track.uri.clone();
+        // The worker retries a transient failure with a fresh request id. That
+        // newer id must be accepted, otherwise the Playing event is dropped and
+        // the load watchdog fires forever.
+        app.handle_action(Action::PlayerLoading {
+            play_request_id: 2,
+            track_uri: None,
+        })
+        .unwrap();
+        assert_eq!(app.active_play_request, Some(2));
+        app.handle_action(Action::PlayerPlaying {
+            play_request_id: 2,
+            position_ms: 1_000,
+            track_uri: Some(uri),
+            at: Instant::now(),
+        })
+        .unwrap();
+        assert!(app.load_started.is_none());
+        assert!(app.now_playing.as_ref().unwrap().playing);
+        assert_eq!(
+            app.now_playing.as_ref().unwrap().position,
+            Duration::from_secs(1)
+        );
+        // A later reconnect/retry id keeps moving forward too.
+        app.handle_action(Action::PlayerLoading {
+            play_request_id: 3,
+            track_uri: None,
+        })
+        .unwrap();
+        assert_eq!(app.active_play_request, Some(3));
+    }
+
+    #[tokio::test]
     async fn watchdog_recovers_from_a_load_that_never_starts() {
         let mut app = playing_app_at(0);
         app.load_started = Some(Instant::now() - LOAD_WATCHDOG - Duration::from_secs(1));
         app.handle_action(Action::Tick).unwrap();
-        assert!(!app.now_playing.as_ref().unwrap().playing);
         assert_eq!(app.load_attempts, 1);
         assert!(app.status.contains("retrying"));
+        // The retry keeps the playback intent and resumes from the last known
+        // position, so a stuck load recovers without pausing or rewinding.
+        assert!(app.now_playing.as_ref().unwrap().playing);
+        assert_eq!(
+            app.now_playing.as_ref().unwrap().position,
+            Duration::from_secs(10)
+        );
     }
 
     #[tokio::test]
@@ -5792,20 +5861,20 @@ mod tests {
     fn album_and_artist_tabs_keep_separate_lists() {
         let mut app = test_app();
         app.tab = Tab::Albums;
-        app.handle_action(Action::AlbumSearchResults { request_id: app.search_request_id, result: Ok(vec![demo_album(
-            "album-1",
-            "Album One",
-        )]) })
+        app.handle_action(Action::AlbumSearchResults {
+            request_id: app.search_request_id,
+            result: Ok(vec![demo_album("album-1", "Album One")]),
+        })
         .unwrap();
         assert_eq!(app.albums.len(), 1);
         assert_eq!(app.list_len(), 1);
         assert!(app.status.contains("1 albums"));
 
         app.tab = Tab::Artists;
-        app.handle_action(Action::ArtistSearchResults { request_id: app.search_request_id, result: Ok(vec![demo_artist(
-            "artist-1",
-            "Artist One",
-        )]) })
+        app.handle_action(Action::ArtistSearchResults {
+            request_id: app.search_request_id,
+            result: Ok(vec![demo_artist("artist-1", "Artist One")]),
+        })
         .unwrap();
         assert_eq!(app.artists.len(), 1);
         assert_eq!(app.list_len(), 1);
