@@ -387,15 +387,28 @@ pub enum Action {
     Resize(u16, u16),
     Key(KeyEvent),
     Loading(String),
-    SearchResults(Result<Vec<Track>, String>),
-    AlbumSearchResults(Result<Vec<Album>, String>),
-    ArtistSearchResults(Result<Vec<Artist>, String>),
+    SearchResults {
+        request_id: u64,
+        result: Result<Vec<Track>, String>,
+    },
+    AlbumSearchResults {
+        request_id: u64,
+        result: Result<Vec<Album>, String>,
+    },
+    ArtistSearchResults {
+        request_id: u64,
+        result: Result<Vec<Artist>, String>,
+    },
     /// Full album metadata plus all of its tracks.
     AlbumDetailsLoaded(Result<(Album, Vec<Track>), String>),
     /// Artist metadata plus their albums (the deprecated top-tracks endpoint
     /// is deliberately not used).
     ArtistDetailsLoaded(Result<(Artist, Vec<Album>), String>),
     PlaylistsLoaded(Result<Vec<Playlist>, String>),
+    PlaylistsPageLoaded {
+        offset: u32,
+        result: Result<(Vec<Playlist>, u32), String>,
+    },
     /// Full playlist metadata plus its tracks and per-track attribution.
     PlaylistDetailsLoaded(Result<(Playlist, Vec<Track>), String>),
     PlaylistCreated(Result<Playlist, String>),
@@ -502,6 +515,8 @@ pub enum Action {
         play_request_id: u64,
         track_uri: Option<String>,
     },
+    /// librespot requested the next track to be preloaded.
+    PreloadNextTrack,
     /// Background audio-key preflight finished. The generation is checked so a
     /// slow response for an old selection cannot start the wrong track.
     StartOnlinePlayback {
@@ -564,6 +579,7 @@ pub struct App {
     config_file: Option<PathBuf>,
     pub search_query: String,
     pub search_active: bool,
+    search_request_id: u64,
     pub list_state: ListState,
     pub tracks: Vec<Track>,
     pub albums: Vec<Album>,
@@ -731,6 +747,7 @@ impl App {
             config_file,
             search_query: String::new(),
             search_active: false,
+            search_request_id: 0,
             list_state,
             tracks: Vec::new(),
             albums: Vec::new(),
@@ -1169,7 +1186,8 @@ impl App {
         self.status = format!("Downloading '{title}'...");
         tokio::spawn(async move {
             // Report audio progress first; optional assets run in their own task.
-            let result = offline::download_track(&player.session, &track, &dir)
+            let session = player.session().await;
+            let result = offline::download_track(&session, &track, &dir)
                 .await
                 .map_err(|err| format!("{err:#}"));
             let saved = result.is_ok();
@@ -1290,7 +1308,8 @@ impl App {
                 if index > 0 {
                     tokio::time::sleep(Duration::from_millis(400)).await;
                 }
-                let result = offline::download_track(&player.session, &track, &dir)
+                let session = player.session().await;
+                let result = offline::download_track(&session, &track, &dir)
                     .await
                     .map_err(|err| format!("{err:#}"));
                 if result.is_err() {
@@ -1439,7 +1458,8 @@ impl App {
                 if index > 0 {
                     tokio::time::sleep(Duration::from_millis(400)).await;
                 }
-                let result = offline::download_track(&player.session, &track, &dir)
+                let session = player.session().await;
+                let result = offline::download_track(&session, &track, &dir)
                     .await
                     .map_err(|err| format!("{err:#}"));
                 if result.is_err() {
@@ -1704,11 +1724,18 @@ impl App {
         }
     }
 
-    /// Start an online load only after a key preflight succeeds. librespot 0.8
-    /// falls back to decoding encrypted bytes when its own 1.5-second key
-    /// request times out, which produces "skipping junk" MP3 warnings and no
-    /// sound. The whole check runs off the UI thread so the TUI stays responsive.
+    /// Start an online load. The fast path loads immediately for low latency.
+    /// Retries/fallbacks use key preflight to avoid librespot's encrypted-bytes
+    /// decode stall on transient key failures.
     fn start_online_load(&mut self, uri: &str, position: Duration) {
+        self.start_online_load_inner(uri, position, false);
+    }
+
+    fn start_online_load_with_preflight(&mut self, uri: &str, position: Duration) {
+        self.start_online_load_inner(uri, position, true);
+    }
+
+    fn start_online_load_inner(&mut self, uri: &str, position: Duration, preflight: bool) {
         let Some(player) = self.player.clone() else {
             return;
         };
@@ -1716,12 +1743,34 @@ impl App {
         let generation = self.play_generation;
         self.needs_reload = false;
         self.load_started = Some(Instant::now());
-        self.status = "Preparing audio…".to_string();
-        let tx = self.tx.clone();
         let uri = uri.to_string();
         let position_ms = position.as_millis().min(u128::from(u32::MAX)) as u32;
+
+        if !preflight {
+            // Fast path: issue load immediately. Worker reconnect/retry handles
+            // transient session issues; watchdog/failure path falls back to preflight.
+            let start_playing = self.now_playing.as_ref().is_some_and(|np| np.playing);
+            let result = if start_playing {
+                player.play_uri_at(&uri, position_ms)
+            } else {
+                player.play_uri_at_paused(&uri, position_ms)
+            };
+            match result {
+                Ok(()) => {
+                    self.status = "Loading audio…".to_string();
+                }
+                Err(err) => {
+                    self.playback_failed(format!("Could not start playback: {err:#}"), false);
+                }
+            }
+            return;
+        }
+
+        self.status = "Preparing audio…".to_string();
+        let tx = self.tx.clone();
         tokio::spawn(async move {
-            let action = match crate::player::preflight_audio_key(&player.session, &uri).await {
+            let session = player.session().await;
+            let action = match crate::player::preflight_audio_key(&session, &uri).await {
                 Ok(()) => Action::StartOnlinePlayback {
                     generation,
                     uri,
@@ -1753,7 +1802,8 @@ impl App {
             self.load_attempts += 1;
             if let Some(np) = &self.now_playing {
                 let uri = np.track.uri.clone();
-                self.start_online_load(&uri, Duration::ZERO);
+                // Use preflight on retries to avoid the known encrypted-audio stall.
+                self.start_online_load_with_preflight(&uri, Duration::ZERO);
             }
             self.status = format!(
                 "{message} — retrying ({}/{MAX_LOAD_ATTEMPTS})",
@@ -1840,7 +1890,10 @@ impl App {
                 self.loading = true;
                 self.status = message;
             }
-            Action::SearchResults(result) => {
+            Action::SearchResults { request_id, result } => {
+                if request_id != self.search_request_id {
+                    return Ok(());
+                }
                 self.loading = false;
                 match result {
                     Ok(tracks) => {
@@ -1851,7 +1904,10 @@ impl App {
                     Err(err) => self.set_error(err),
                 }
             }
-            Action::AlbumSearchResults(result) => {
+            Action::AlbumSearchResults { request_id, result } => {
+                if request_id != self.search_request_id {
+                    return Ok(());
+                }
                 self.loading = false;
                 match result {
                     Ok(albums) => {
@@ -1867,7 +1923,10 @@ impl App {
                     Err(err) => self.set_error(err),
                 }
             }
-            Action::ArtistSearchResults(result) => {
+            Action::ArtistSearchResults { request_id, result } => {
+                if request_id != self.search_request_id {
+                    return Ok(());
+                }
                 self.loading = false;
                 match result {
                     Ok(artists) => {
@@ -1934,6 +1993,50 @@ impl App {
                         self.load_selected_playlist_cover();
                     }
                     Err(err) => self.set_error(err),
+                }
+            }
+            Action::PlaylistsPageLoaded { offset, result } => {
+                match result {
+                    Ok((mut playlists, total)) => {
+                        for playlist in &mut playlists {
+                            if let Some(draft) = self.playlist_drafts.get(&playlist.id) {
+                                playlist.name = draft.name.clone();
+                                playlist.track_count = Some(draft.tracks.len() as u32);
+                            }
+                        }
+                        if offset == 0 {
+                            self.playlists = playlists;
+                        } else {
+                            // Avoid duplicates if a reload races.
+                            let existing: std::collections::HashSet<String> =
+                                self.playlists.iter().map(|p| p.id.clone()).collect();
+                            self.playlists.extend(
+                                playlists
+                                    .into_iter()
+                                    .filter(|p| !existing.contains(&p.id)),
+                            );
+                        }
+                        let loaded = self.playlists.len() as u32;
+                        if loaded < total {
+                            self.loading = true;
+                            self.status = format!("Loading playlists... {loaded}/{total}");
+                            self.load_playlists_page(loaded);
+                        } else {
+                            self.loading = false;
+                            self.status = format!("Loaded {} playlists", self.playlists.len());
+                        }
+                        self.load_selected_playlist_cover();
+                    }
+                    Err(err) => {
+                        // Keep partial playlists if first page already loaded.
+                        if self.playlists.is_empty() {
+                            self.loading = false;
+                            self.set_error(err);
+                        } else {
+                            self.loading = false;
+                            self.status = format!("Loaded {} playlists (some pages failed: {err})", self.playlists.len());
+                        }
+                    }
                 }
             }
             Action::PlaylistDetailsLoaded(result) => {
@@ -2323,6 +2426,7 @@ impl App {
                 }
                 self.anchor_position(position, at);
                 self.sync_lyric_cursor();
+                self.preload_next_track();
             }
             Action::PlayerPaused {
                 play_request_id,
@@ -2367,6 +2471,9 @@ impl App {
                 self.playback_failed("Track unavailable for playback".to_string(), true);
             }
             Action::PlayerUnavailable { .. } => {}
+            Action::PreloadNextTrack => {
+                self.preload_next_track();
+            }
             Action::StartOnlinePlayback {
                 generation,
                 uri,
@@ -2685,6 +2792,7 @@ impl App {
                     if query.is_empty() {
                         self.status = "Search cleared".to_string();
                     } else {
+                        self.search_request_id = self.search_request_id.wrapping_add(1);
                         self.status = format!("Searching for '{query}'...");
                         self.loading = true;
                         match self.tab {
@@ -3911,7 +4019,6 @@ impl App {
         // A new track starts with lyrics following playback again.
         self.lyrics_auto_scroll = true;
         self.lyric_cursor = 0;
-        self.sync_lyric_cursor();
         // Keep the queue cursor on whatever is now playing.
         self.queue_cursor = self.play_position();
 
@@ -3942,8 +4049,9 @@ impl App {
             }
         }
 
-        self.fetch_lyrics(&track);
+        // Load UI metadata after the playback command is issued.
         self.load_cover_art(&track);
+        self.fetch_lyrics(&track);
     }
 
     fn toggle_play(&mut self) {
@@ -4063,6 +4171,49 @@ impl App {
         let track_index = self.play_order[next];
         self.set_queue_track_index(track_index);
         self.select_current();
+    }
+
+    fn next_track_in_queue(&self) -> Option<Track> {
+        if self.tracks.is_empty() {
+            return None;
+        }
+        let mut order = self.play_order.clone();
+        if order.len() != self.tracks.len() {
+            order = (0..self.tracks.len()).collect();
+        }
+        let pos = order
+            .iter()
+            .position(|&index| Some(index) == {
+                if self.tab == Tab::Downloads {
+                    Some(self.offline_track_index)
+                } else {
+                    self.list_state.selected()
+                }
+            })
+            .unwrap_or(0);
+        let next = (pos + 1) % order.len();
+        let at_last = pos + 1 >= order.len();
+        if at_last && self.repeat == RepeatMode::Off {
+            return None;
+        }
+        if at_last && self.repeat == RepeatMode::One {
+            return self.now_playing.as_ref().map(|np| np.track.clone());
+        }
+        order.get(next).and_then(|&idx| self.tracks.get(idx).cloned())
+    }
+
+    fn preload_next_track(&self) {
+        if self.playback_mode != PlaybackMode::Online {
+            return;
+        }
+        let Some(player) = &self.player else { return };
+        let Some(next) = self.next_track_in_queue() else { return };
+        if self.now_playing.as_ref().is_some_and(|np| np.track.uri == next.uri) {
+            return;
+        }
+        if let Err(err) = player.preload_uri(&next.uri) {
+            tracing::debug!("preload skipped for {}: {err:#}", next.uri);
+        }
     }
 
     fn prev_track(&mut self) {
@@ -4222,11 +4373,12 @@ impl App {
             return;
         };
         let tx = self.tx.clone();
+        let request_id = self.search_request_id;
         tokio::spawn(async move {
             let result = crate::api::search_tracks(&client, &query)
                 .await
                 .map_err(|err| format!("{err:#}"));
-            let _ = tx.send(Action::SearchResults(result)).await;
+            let _ = tx.send(Action::SearchResults { request_id, result }).await;
         });
     }
 
@@ -4236,11 +4388,12 @@ impl App {
             return;
         };
         let tx = self.tx.clone();
+        let request_id = self.search_request_id;
         tokio::spawn(async move {
             let result = crate::api::search_albums(&client, &query)
                 .await
                 .map_err(|err| format!("{err:#}"));
-            let _ = tx.send(Action::AlbumSearchResults(result)).await;
+            let _ = tx.send(Action::AlbumSearchResults { request_id, result }).await;
         });
     }
 
@@ -4250,11 +4403,12 @@ impl App {
             return;
         };
         let tx = self.tx.clone();
+        let request_id = self.search_request_id;
         tokio::spawn(async move {
             let result = crate::api::search_artists(&client, &query)
                 .await
                 .map_err(|err| format!("{err:#}"));
-            let _ = tx.send(Action::ArtistSearchResults(result)).await;
+            let _ = tx.send(Action::ArtistSearchResults { request_id, result }).await;
         });
     }
 
@@ -4292,12 +4446,31 @@ impl App {
         };
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let result = crate::api::current_user_playlists(&client)
+            let result = crate::api::current_user_playlists_page(&client, 0, 50)
                 .await
                 .map_err(|err| format!("{err:#}"));
-            let _ = tx.send(Action::PlaylistsLoaded(result)).await;
+            let _ = tx
+                .send(Action::PlaylistsPageLoaded { offset: 0, result })
+                .await;
         });
     }
+
+    fn load_playlists_page(&self, offset: u32) {
+        let Some(client) = self.api_client.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = crate::api::current_user_playlists_page(&client, offset, 50)
+                .await
+                .map_err(|err| format!("{err:#}"));
+            let _ = tx
+                .send(Action::PlaylistsPageLoaded { offset, result })
+                .await;
+        });
+    }
+
+
 
     pub fn load_playlist_tracks(&self, playlist_id: String) {
         let Some(client) = self.api_client.clone() else {
@@ -5619,20 +5792,20 @@ mod tests {
     fn album_and_artist_tabs_keep_separate_lists() {
         let mut app = test_app();
         app.tab = Tab::Albums;
-        app.handle_action(Action::AlbumSearchResults(Ok(vec![demo_album(
+        app.handle_action(Action::AlbumSearchResults { request_id: app.search_request_id, result: Ok(vec![demo_album(
             "album-1",
             "Album One",
-        )])))
+        )]) })
         .unwrap();
         assert_eq!(app.albums.len(), 1);
         assert_eq!(app.list_len(), 1);
         assert!(app.status.contains("1 albums"));
 
         app.tab = Tab::Artists;
-        app.handle_action(Action::ArtistSearchResults(Ok(vec![demo_artist(
+        app.handle_action(Action::ArtistSearchResults { request_id: app.search_request_id, result: Ok(vec![demo_artist(
             "artist-1",
             "Artist One",
-        )])))
+        )]) })
         .unwrap();
         assert_eq!(app.artists.len(), 1);
         assert_eq!(app.list_len(), 1);

@@ -369,28 +369,44 @@ pub async fn artist_details(
     Ok((artist_from_full(&full), albums))
 }
 
-async fn current_user_id(client: &AuthCodePkceSpotify) -> Option<String> {
-    client.me().await.ok().map(|user| user.id.id().to_string())
-}
-
-/// Fetch the current user's playlists (first page, up to 50).
-pub async fn current_user_playlists(client: &AuthCodePkceSpotify) -> Result<Vec<Playlist>> {
-    let me_id = current_user_id(client).await;
+/// Fetch one page of the current user's playlists.
+pub async fn current_user_playlists_page(
+    client: &AuthCodePkceSpotify,
+    offset: u32,
+    limit: u32,
+) -> Result<(Vec<Playlist>, u32)> {
     let page = client
-        .current_user_playlists_manual(Some(50), None)
+        .current_user_playlists_manual(Some(limit), Some(offset))
         .await
         .map_err(map_spotify_error)
         .context("fetching playlists failed")?;
-    Ok(page
+    let total = page.total;
+    let items = page
         .items
         .iter()
-        .map(|playlist| playlist_from_simplified(playlist, me_id.as_deref()))
-        .collect())
+        .map(|playlist| playlist_from_simplified(playlist, None))
+        .collect();
+    Ok((items, total))
 }
 
-/// Fetch full details and the tracks of a playlist by its raw ID or URI.
-/// Contributors are derived from the `added_by` field of the playlist items:
-/// Spotify's Web API no longer exposes a separate collaborator list.
+/// Fetch the current user's playlists (all pages).
+pub async fn current_user_playlists(client: &AuthCodePkceSpotify) -> Result<Vec<Playlist>> {
+    let mut playlists = Vec::new();
+    let mut offset = 0u32;
+    loop {
+        let (mut page, total) = current_user_playlists_page(client, offset, 50).await?;
+        let count = page.len() as u32;
+        playlists.append(&mut page);
+        offset += count;
+        if offset >= total || count == 0 {
+            break;
+        }
+    }
+    Ok(playlists)
+}
+
+/// Fetch full details and all tracks of a playlist by its raw ID or URI.
+/// Tracks are fetched page-by-page (100 items each) for speed/correctness on large playlists.
 pub async fn playlist_details(
     client: &AuthCodePkceSpotify,
     playlist_id: &str,
@@ -398,15 +414,16 @@ pub async fn playlist_details(
     let id = PlaylistId::from_id_or_uri(playlist_id)
         .with_context(|| format!("invalid playlist ID/URI: {playlist_id}"))?;
     let full = client
-        .playlist(id, None, None)
+        .playlist(id.clone(), None, None)
         .await
         .map_err(map_spotify_error)
         .context("fetching playlist failed")?;
 
-    let me_id = current_user_id(client).await;
-    let labels = build_user_labels(&full, me_id.as_deref());
+    let labels = build_user_labels(&full, None);
     let mut contributors: Vec<String> = Vec::new();
     let mut tracks = Vec::new();
+
+    // First page from full playlist payload.
     for item in &full.items.items {
         if let Some(user) = &item.added_by {
             if let Some(label) = labels.get(user.id.id()) {
@@ -419,10 +436,48 @@ pub async fn playlist_details(
             tracks.push(track);
         }
     }
-    Ok((
-        playlist_from_full(&full, contributors, me_id.as_deref()),
-        tracks,
-    ))
+
+    // Fetch remaining pages.
+    let total = full.items.total;
+    let mut offset = full.items.items.len() as u32;
+    while offset < total {
+        let page = client
+            .playlist_items_manual(id.clone(), None, None, Some(100), Some(offset))
+            .await
+            .map_err(map_spotify_error)
+            .context("fetching playlist tracks failed")?;
+        let count = page.items.len() as u32;
+        if count == 0 {
+            break;
+        }
+        for item in &page.items {
+            if let Some(user) = &item.added_by {
+                let uid = user.id.id().to_string();
+                let label = labels
+                    .get(&uid)
+                    .cloned()
+                    .or_else(|| display_name(user))
+                    .unwrap_or_else(|| "Collaborator".to_string());
+                if !contributors.contains(&label) {
+                    contributors.push(label.clone());
+                }
+            }
+            if let Some(playable) = item.item.as_ref() {
+                if let Some(mut track) = track_from_playable(playable) {
+                    track.added_by = item.added_by.as_ref().and_then(|u| {
+                        labels.get(u.id.id()).cloned().or_else(|| display_name(u))
+                    });
+                    tracks.push(track);
+                }
+            }
+        }
+        offset += count;
+    }
+
+    let mut seen = HashSet::new();
+    contributors.retain(|c| seen.insert(c.clone()));
+
+    Ok((playlist_from_full(&full, contributors, None), tracks))
 }
 
 /// Fetch the current user's liked songs (first page, up to 50).
@@ -441,10 +496,10 @@ pub async fn liked_songs(client: &AuthCodePkceSpotify) -> Result<Vec<Track>> {
 
 /// Create a private (non-collaborative) playlist and return its details.
 pub async fn create_playlist(client: &AuthCodePkceSpotify, name: &str) -> Result<Playlist> {
-    let me_id = current_user_id(client).await;
     let user = client.me().await.map_err(map_spotify_error)?;
+    let me_id = Some(user.id.id().to_string());
     let full = client
-        .user_playlist_create(user.id, name, Some(false), Some(false), None)
+        .user_playlist_create(user.id.clone(), name, Some(false), Some(false), None)
         .await
         .map_err(map_spotify_error)
         .context("creating playlist failed")?;

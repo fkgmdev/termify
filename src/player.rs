@@ -14,7 +14,9 @@ use librespot_playback::audio_backend;
 use librespot_playback::config::{AudioFormat, PlayerConfig};
 use librespot_playback::mixer::softmixer::SoftMixer;
 use librespot_playback::mixer::{Mixer, MixerConfig};
-use librespot_playback::player::{Player, PlayerEventChannel};
+use librespot_playback::player::{Player, PlayerEvent, PlayerEventChannel};
+use tokio::sync::{mpsc, RwLock};
+use tokio::time;
 
 use crate::config::{Config, Paths};
 use crate::eq::{EqHandle, EqSink};
@@ -32,6 +34,11 @@ const PLAYBACK_FORMATS: [AudioFileFormat; 7] = [
     AudioFileFormat::MP3_320,
 ];
 const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn reconnect_delay(failed_attempts: u32) -> Duration {
+    Duration::from_secs(2u64.saturating_pow(failed_attempts.saturating_sub(1)).min(30))
+}
 
 /// Check that Spotify will actually give us an audio key before asking
 /// librespot to load a track.
@@ -66,12 +73,28 @@ pub async fn preflight_audio_key(session: &Session, uri: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+enum PlayerCommand {
+    Load {
+        uri: SpotifyUri,
+        start_playing: bool,
+        position_ms: u32,
+    },
+    Play,
+    Pause,
+    Stop,
+    Seek(u32),
+    SetVolume(u16),
+    Preload(SpotifyUri),
+    Shutdown,
+}
+
 pub struct LocalPlayer {
-    /// Kept alive so the streaming connection stays open for the player's lifetime.
-    #[allow(dead_code)]
-    pub session: Session,
-    pub player: Arc<Player>,
-    pub mixer: SoftMixer,
+    /// Shared so reconnects can swap the active session without invalidating
+    /// in-flight preflight/download code that cloned it.
+    session: Arc<RwLock<Session>>,
+    mixer: Arc<SoftMixer>,
+    commands: mpsc::UnboundedSender<PlayerCommand>,
 }
 
 impl LocalPlayer {
@@ -82,7 +105,7 @@ impl LocalPlayer {
         config: &Config,
         paths: &Paths,
         eq: &EqHandle,
-    ) -> Result<Self> {
+    ) -> Result<(Self, mpsc::UnboundedReceiver<PlayerEvent>)> {
         // librespot's login5/keymaster exchange needs its built-in desktop client
         // ID for audio keys; the custom ID is only for OAuth and the Web API.
         let session_config = SessionConfig {
@@ -97,12 +120,12 @@ impl LocalPlayer {
         )
         .context("creating librespot cache")?;
 
-        let session = Session::new(session_config, Some(cache));
+        let session = Session::new(session_config.clone(), Some(cache.clone()));
         let credentials = Credentials::with_access_token(access_token.to_string());
-        session.connect(credentials, true).await?;
+        session.connect(credentials.clone(), true).await?;
         tracing::info!(username = %session.username(), "librespot session connected");
 
-        let mixer = SoftMixer::open(MixerConfig::default())?;
+        let mixer = Arc::new(SoftMixer::open(MixerConfig::default())?);
         mixer.set_volume((u32::from(config.volume) * u32::from(u16::MAX) / 100) as u16);
 
         let sink_builder = audio_backend::find(Some(config.audio_backend.clone()))
@@ -116,18 +139,42 @@ impl LocalPlayer {
                 ..PlayerConfig::default()
             },
             session.clone(),
-            mixer.clone().get_soft_volume(),
+            mixer.get_soft_volume(),
             move || {
                 let sink = sink_builder(None, AudioFormat::default());
                 Box::new(EqSink::new(sink, sink_eq.clone()))
             },
         );
 
-        Ok(Self {
-            session,
-            player,
-            mixer,
-        })
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let session = Arc::new(RwLock::new(session));
+        tokio::spawn(run_worker(Worker {
+            commands: cmd_rx,
+            events_out: event_tx,
+            player_events: player.get_player_event_channel(),
+            session: session.clone(),
+            player: player.clone(),
+            mixer: mixer.clone(),
+            session_config,
+            cache: Some(cache),
+            credentials,
+        }));
+
+        Ok((
+            Self {
+                session,
+                mixer,
+                commands: cmd_tx,
+            },
+            event_rx,
+        ))
+    }
+
+    /// Current session. Cloned so callers can run metadata/key requests while a
+    /// reconnect swaps the active session.
+    pub async fn session(&self) -> Session {
+        self.session.read().await.clone()
     }
 
     pub fn play_uri(&self, uri: &str) -> Result<()> {
@@ -148,36 +195,224 @@ impl LocalPlayer {
         let parsed = SpotifyUri::from_uri(uri)
             .map_err(|err| anyhow::anyhow!("invalid Spotify URI: {err}"))?;
         anyhow::ensure!(parsed.is_playable(), "URI is not playable: {uri}");
-        self.player.load(parsed, start_playing, position_ms);
+        let _ = self.commands.send(PlayerCommand::Load {
+            uri: parsed,
+            start_playing,
+            position_ms,
+        });
         Ok(())
     }
 
     pub fn play(&self) {
-        self.player.play();
+        let _ = self.commands.send(PlayerCommand::Play);
     }
 
     pub fn pause(&self) {
-        self.player.pause();
+        let _ = self.commands.send(PlayerCommand::Pause);
     }
 
     pub fn seek(&self, position_ms: u32) {
-        self.player.seek(position_ms);
+        let _ = self.commands.send(PlayerCommand::Seek(position_ms));
     }
 
     /// Cancel a load that never produced audio. Unlike `pause`, `stop` moves
     /// librespot out of its terminated `Loading` state so a later `play()` can
     /// actually work again.
     pub fn stop(&self) {
-        self.player.stop();
+        let _ = self.commands.send(PlayerCommand::Stop);
     }
 
     pub fn set_volume(&self, percent: u16) {
         let percent = percent.min(100);
-        self.mixer
-            .set_volume((u32::from(percent) * u32::from(u16::MAX) / 100) as u16);
+        let value = (u32::from(percent) * u32::from(u16::MAX) / 100) as u16;
+        self.mixer.set_volume(value);
+        let _ = self.commands.send(PlayerCommand::SetVolume(value));
     }
 
-    pub fn event_channel(&self) -> PlayerEventChannel {
-        self.player.get_player_event_channel()
+    pub fn preload_uri(&self, uri: &str) -> Result<()> {
+        let parsed = SpotifyUri::from_uri(uri)
+            .map_err(|err| anyhow::anyhow!("invalid Spotify URI: {err}"))?;
+        if parsed.is_playable() {
+            let _ = self.commands.send(PlayerCommand::Preload(parsed));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LocalPlayer {
+    fn drop(&mut self) {
+        let _ = self.commands.send(PlayerCommand::Shutdown);
+    }
+}
+
+struct Worker {
+    commands: mpsc::UnboundedReceiver<PlayerCommand>,
+    events_out: mpsc::UnboundedSender<PlayerEvent>,
+    player_events: PlayerEventChannel,
+    session: Arc<RwLock<Session>>,
+    player: Arc<Player>,
+    mixer: Arc<SoftMixer>,
+    session_config: SessionConfig,
+    cache: Option<Cache>,
+    credentials: Credentials,
+}
+
+async fn run_worker(mut worker: Worker) {
+    let mut reconnect: Option<tokio::task::JoinHandle<Result<Session, librespot_core::Error>>> =
+        None;
+    let mut failed_attempts: u32 = 0;
+    let mut loading: Option<(SpotifyUri, bool, u32)> = None;
+    let mut load_failed = false;
+    let mut preload: Option<SpotifyUri> = None;
+    let mut preload_retried = false;
+
+    loop {
+        let session_invalid = { worker.session.read().await.is_invalid() };
+        if session_invalid && reconnect.is_none() {
+            let delay = reconnect_delay(failed_attempts);
+            tracing::warn!("librespot session invalidated, reconnecting in {delay:?}");
+            let session_config = worker.session_config.clone();
+            let cache = worker.cache.clone();
+            let credentials = worker.credentials.clone();
+            reconnect = Some(tokio::spawn(async move {
+                time::sleep(delay).await;
+                let session = Session::new(session_config, cache);
+                time::timeout(CONNECT_TIMEOUT, session.connect(credentials, true))
+                    .await
+                    .unwrap_or_else(|e| Err(librespot_core::Error::deadline_exceeded(e)))
+                    .map(|_| session)
+            }));
+        }
+
+        tokio::select! {
+            result = async { reconnect.as_mut().unwrap().await }, if reconnect.is_some() => {
+                reconnect = None;
+                match result {
+                    Ok(Ok(session)) => {
+                        tracing::info!("librespot session reconnected");
+                        worker.player.set_session(session.clone());
+                        *worker.session.write().await = session;
+                        failed_attempts = 0;
+                        load_failed = false;
+                        preload_retried = false;
+                        if let Some((uri, start_playing, position_ms)) = loading.clone() {
+                            worker.player.load(uri, start_playing, position_ms);
+                        }
+                        if let Some(uri) = preload.clone() {
+                            worker.player.preload(uri);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        failed_attempts += 1;
+                        tracing::error!("librespot reconnect failed: {err}");
+                    }
+                    Err(err) => {
+                        failed_attempts += 1;
+                        tracing::error!("librespot reconnect task failed: {err}");
+                    }
+                }
+            }
+            Some(cmd) = worker.commands.recv() => match cmd {
+                PlayerCommand::Load { uri, start_playing, position_ms } => {
+                    preload = None;
+                    loading = Some((uri.clone(), start_playing, position_ms));
+                    load_failed = false;
+                    worker.player.load(uri, start_playing, position_ms);
+                }
+                PlayerCommand::Play => {
+                    if let Some((_, start_playing, _)) = loading.as_mut() {
+                        *start_playing = true;
+                    }
+                    let session_invalid = { worker.session.read().await.is_invalid() };
+                    if load_failed && !session_invalid {
+                        if let Some((uri, _, position_ms)) = loading.clone() {
+                            worker.player.load(uri, true, position_ms);
+                        }
+                    }
+                    worker.player.play();
+                }
+                PlayerCommand::Pause => {
+                    if let Some((_, start_playing, _)) = loading.as_mut() {
+                        *start_playing = false;
+                    }
+                    worker.player.pause();
+                }
+                PlayerCommand::Stop => {
+                    loading = None;
+                    preload = None;
+                    worker.player.stop();
+                }
+                PlayerCommand::Seek(pos) => {
+                    if let Some((_, _, position_ms)) = loading.as_mut() {
+                        *position_ms = pos;
+                    }
+                    worker.player.seek(pos);
+                }
+                PlayerCommand::SetVolume(volume) => {
+                    worker.mixer.set_volume(volume);
+                }
+                PlayerCommand::Preload(uri) => {
+                    preload = Some(uri.clone());
+                    preload_retried = false;
+                    worker.player.preload(uri);
+                }
+                PlayerCommand::Shutdown => {
+                    worker.player.stop();
+                    worker.session.read().await.shutdown();
+                    break;
+                }
+            },
+            event = worker.player_events.recv() => {
+                let Some(event) = event else {
+                    tracing::warn!("librespot player event channel closed");
+                    break;
+                };
+                let forward = match &event {
+                    PlayerEvent::Playing { track_id, .. } => {
+                        loading.take_if(|(uri, ..)| uri == track_id);
+                        true
+                    }
+                    PlayerEvent::Paused { track_id, .. } => {
+                        loading.take_if(|(uri, ..)| uri == track_id);
+                        true
+                    }
+                    PlayerEvent::EndOfTrack { track_id, .. } => {
+                        loading.take_if(|(uri, ..)| uri == track_id);
+                        preload = None;
+                        true
+                    }
+                    PlayerEvent::Unavailable { track_id, .. } => {
+                        if let Some((uri, start_playing, position_ms)) = loading.clone().filter(|(uri, ..)| uri == track_id) {
+                            let session_invalid = { worker.session.read().await.is_invalid() };
+                            if load_failed || session_invalid {
+                                tracing::warn!("track unavailable, keeping paused state: {uri:?}");
+                                true
+                            } else {
+                                tracing::warn!("track unavailable, retrying once: {uri:?}");
+                                worker.player.load(uri, start_playing, position_ms);
+                                load_failed = true;
+                                // Don't forward the first transient unavailable; retry may succeed.
+                                false
+                            }
+                        } else if let Some(uri) = preload.clone().filter(|uri| uri == track_id) {
+                            let session_invalid = { worker.session.read().await.is_invalid() };
+                            if !preload_retried && !session_invalid {
+                                preload_retried = true;
+                                worker.player.preload(uri);
+                                false
+                            } else {
+                                true
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                    _ => true,
+                };
+                if forward && worker.events_out.send(event).is_err() {
+                    break;
+                }
+            }
+        }
     }
 }

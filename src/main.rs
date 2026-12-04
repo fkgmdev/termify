@@ -114,16 +114,23 @@ async fn main() -> Result<()> {
                 .context("authenticating for local playback")?;
 
             println!("Connecting to Spotify for local playback...");
-            let local = player::LocalPlayer::connect(&access_token, &config, &paths, &eq).await?;
+            let (local, mut events) = player::LocalPlayer::connect(&access_token, &config, &paths, &eq).await?;
             local.play_uri(&uri)?;
             println!("Playing {uri} locally. Press Ctrl-C to stop.");
-            tokio::signal::ctrl_c().await?;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = async {
+                    while let Some(event) = events.recv().await {
+                        tracing::debug!(?event, "player event");
+                    }
+                } => {}
+            }
         }
         Some(Command::Download { uri }) => {
             let access_token = auth::playback_access_token(&paths, cli.relogin)
                 .await
                 .context("authenticating for local playback")?;
-            let local = player::LocalPlayer::connect(&access_token, &config, &paths, &eq)
+            let (local, _events) = player::LocalPlayer::connect(&access_token, &config, &paths, &eq)
                 .await
                 .context("connecting to Spotify for local playback")?;
             let mut downloads = offline::DownloadStore::open(&paths.downloads_dir)?;
@@ -137,8 +144,9 @@ async fn main() -> Result<()> {
                 added_by: None,
             };
             let assets = offline::DownloadAssets::new(Some(paths.lyrics_cache_file.clone()));
+            let session = local.session().await;
             match offline::download_track_with_assets(
-                &local.session,
+                &session,
                 &track,
                 downloads.dir(),
                 &assets,
@@ -215,7 +223,7 @@ async fn main() -> Result<()> {
 
                 let player =
                     match player::LocalPlayer::connect(&access_token, &config, &paths, &eq).await {
-                        Ok(p) => Some(p),
+                        Ok((p, events)) => Some((p, events)),
                         Err(err) => {
                             tracing::warn!("Local playback unavailable: {err}");
                             eprintln!(
@@ -234,7 +242,7 @@ async fn main() -> Result<()> {
 
 async fn run_tui(
     spotify: Option<rspotify::AuthCodePkceSpotify>,
-    local_player: Option<player::LocalPlayer>,
+    local_player: Option<(player::LocalPlayer, tokio::sync::mpsc::UnboundedReceiver<librespot_playback::player::PlayerEvent>)>,
     paths: &config::Paths,
     config: &config::Config,
     eq: &eq::EqHandle,
@@ -268,11 +276,25 @@ async fn run_tui(
     let can_query = art_blocked_reason.is_none()
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
+    // Image capability probing can block on terminals that don't answer quickly.
+    // Do it off the UI path and fall back fast so startup feels instant.
     let picker = if can_query {
-        Picker::from_query_stdio().unwrap_or_else(|err| {
-            tracing::warn!("Terminal image query failed, using halfblocks: {err}");
-            Picker::halfblocks()
-        })
+        let probe = tokio::task::spawn_blocking(Picker::from_query_stdio);
+        match tokio::time::timeout(Duration::from_millis(750), probe).await {
+            Ok(Ok(Ok(picker))) => picker,
+            Ok(Ok(Err(err))) => {
+                tracing::warn!("Terminal image query failed, using halfblocks: {err}");
+                Picker::halfblocks()
+            }
+            Ok(Err(err)) => {
+                tracing::warn!("Terminal image query task failed, using halfblocks: {err}");
+                Picker::halfblocks()
+            }
+            Err(_) => {
+                tracing::warn!("Terminal image query timed out, using halfblocks");
+                Picker::halfblocks()
+            }
+        }
     } else {
         Picker::halfblocks()
     };
@@ -323,14 +345,13 @@ async fn run_tui(
         app.load_demo();
     }
 
-    if let Some(player) = local_player {
+    if let Some((player, mut events)) = local_player {
         let player = std::sync::Arc::new(player);
         app.player = Some(player.clone());
 
         let tx_player = tx.clone();
         tokio::spawn(async move {
             use librespot_playback::player::PlayerEvent;
-            let mut events = player.event_channel();
             let track_uri =
                 |track_id: &librespot_core::spotify_uri::SpotifyUri| track_id.to_uri().ok();
             while let Some(event) = events.recv().await {
@@ -404,6 +425,7 @@ async fn run_tui(
                         play_request_id,
                         track_uri: track_uri(&track_id),
                     }),
+                    PlayerEvent::TimeToPreloadNextTrack { .. } => Some(ui::Action::PreloadNextTrack),
                     _ => None,
                 };
                 if let Some(action) = action {
