@@ -2,7 +2,9 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Widget};
+use ratatui::widgets::{
+    Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Tabs, Widget,
+};
 use ratatui_image::protocol::Protocol;
 
 use super::app::{App, RepeatMode, Tab, format_duration, lyric_scroll_offset};
@@ -15,6 +17,25 @@ const GRAY: Color = Color::Gray;
 const DARK_GRAY: Color = Color::DarkGray;
 const WHITE: Color = Color::White;
 const RED: Color = Color::Red;
+const GREEN: Color = Color::Green;
+
+/// Rounded panel with an optional accent. The focused/primary pane gets the
+/// accent border and title; secondary panes stay muted so the eye lands on the
+/// list being navigated.
+fn panel(title: impl Into<String>, accent: bool) -> Block<'static> {
+    let border = if accent { CYAN } else { DARK_GRAY };
+    let title_color = if accent { CYAN } else { GRAY };
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border))
+        .title(Span::styled(
+            title.into(),
+            Style::default()
+                .fg(title_color)
+                .add_modifier(Modifier::BOLD),
+        ))
+}
 
 pub fn render(frame: &mut Frame, app: &App) {
     let chunks = Layout::default()
@@ -45,7 +66,10 @@ pub fn render(frame: &mut Frame, app: &App) {
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
-    let titles: Vec<Line<'static>> = Tab::ALL.iter().map(|tab| Line::from(tab.title())).collect();
+    let titles: Vec<Line<'static>> = Tab::ALL
+        .iter()
+        .map(|tab| Line::from(format!(" {} ", tab.title())))
+        .collect();
 
     let selected = match app.tab {
         Tab::Search => 0,
@@ -59,8 +83,21 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(Span::styled(" termify ", Style::default().fg(CYAN).bold()))
-        .title_bottom(Line::from(" local Spotify client ").right_aligned());
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(DARK_GRAY))
+        .title(Span::styled(
+            " ♪ termify ",
+            Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(
+            Line::from(Span::styled(
+                " local Spotify client ",
+                Style::default()
+                    .fg(DARK_GRAY)
+                    .add_modifier(Modifier::ITALIC),
+            ))
+            .right_aligned(),
+        );
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -72,13 +109,28 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
 
     let tabs = Tabs::new(titles)
         .select(selected)
-        .highlight_style(Style::default().fg(YELLOW).add_modifier(Modifier::BOLD))
-        .divider(" | ");
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(CYAN)
+                .add_modifier(Modifier::BOLD),
+        )
+        .divider(Span::styled(" · ", Style::default().fg(DARK_GRAY)))
+        .padding("", "");
     frame.render_widget(tabs, header_chunks[0]);
 
-    let status = Paragraph::new(app.status.clone())
-        .style(Style::default().fg(GRAY))
-        .alignment(Alignment::Right);
+    let (status_color, status_icon) = if app.error.is_some() {
+        (RED, "!")
+    } else if app.loading {
+        (YELLOW, "…")
+    } else {
+        (GRAY, "·")
+    };
+    let status = Paragraph::new(Line::from(vec![
+        Span::styled(format!("{status_icon} "), Style::default().fg(status_color)),
+        Span::styled(app.status.clone(), Style::default().fg(status_color)),
+    ]))
+    .alignment(Alignment::Right);
     frame.render_widget(status, header_chunks[1]);
 }
 
@@ -106,9 +158,7 @@ fn render_main(frame: &mut Frame, area: Rect, app: &App) {
 
 fn render_queue_pane(frame: &mut Frame, area: Rect, app: &App) {
     let mode = if app.shuffle { " (shuffled)" } else { "" };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(format!(" Queue — {} tracks{mode} ", app.tracks.len()));
+    let block = panel(format!(" Queue — {} tracks{mode} ", app.tracks.len()), true);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -167,7 +217,7 @@ fn render_queue_pane(frame: &mut Frame, area: Rect, app: &App) {
                 .bg(CYAN)
                 .add_modifier(Modifier::BOLD),
         )
-        .highlight_symbol("> ");
+        .highlight_symbol("▸ ");
     frame.render_stateful_widget(list, chunks[0], &mut state);
 
     let hint = Span::styled(
@@ -209,7 +259,7 @@ fn render_lyrics_pane(frame: &mut Frame, area: Rect, app: &App) {
         title = format!(" Lyrics — {track_title} [{}] ", flags.join(", "));
     }
 
-    let block = Block::default().borders(Borders::ALL).title(title);
+    let block = panel(title, true);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -463,14 +513,17 @@ fn render_list_pane(frame: &mut Frame, area: Rect, app: &App) {
                     .now_playing
                     .as_ref()
                     .is_some_and(|np| np.track.uri == track.uri);
+                let downloaded = app.downloads.contains(&track.uri);
                 let style = if is_current {
-                    Style::default().fg(YELLOW)
-                } else if app.downloads.contains(&track.uri) {
-                    Style::default().fg(Color::Green)
+                    Style::default().fg(YELLOW).add_modifier(Modifier::BOLD)
+                } else if downloaded {
+                    Style::default().fg(GREEN)
                 } else {
                     Style::default().fg(WHITE)
                 };
-                let marker = if app.downloads.contains(&track.uri) {
+                let marker = if is_current {
+                    "▶ "
+                } else if downloaded {
                     "↓ "
                 } else {
                     "  "
@@ -484,14 +537,14 @@ fn render_list_pane(frame: &mut Frame, area: Rect, app: &App) {
     };
 
     let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(title))
+        .block(panel(title, true))
         .highlight_style(
             Style::default()
                 .fg(Color::Black)
                 .bg(CYAN)
                 .add_modifier(Modifier::BOLD),
         )
-        .highlight_symbol("> ");
+        .highlight_symbol("▸ ");
 
     frame.render_stateful_widget(list, area, &mut app.list_state.clone());
 }
@@ -520,7 +573,7 @@ fn render_detail_pane(frame: &mut Frame, area: Rect, app: &App) {
     } else {
         " Details "
     };
-    let block = Block::default().borders(Borders::ALL).title(title);
+    let block = panel(title, false);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1015,10 +1068,7 @@ fn render_footer_art(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" Now Playing ")
-        .style(Style::default().fg(CYAN));
+    let block = panel(" Now Playing ", true);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1052,27 +1102,44 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         ])
         .split(text_area);
 
-    let (track_text, progress, volume, playing) = match &app.now_playing {
-        Some(np) => {
-            let icon = if np.playing { "▶" } else { "❚❚" };
-            (
-                format!("{icon} {} — {}", np.track.title, np.track.artist),
-                np.position.as_secs_f64() / np.track.duration.as_secs_f64().max(1.0),
-                np.volume,
-                np.playing,
-            )
-        }
-        None => ("No track selected".to_string(), 0.0, 0, false),
+    let (progress, volume, playing) = match &app.now_playing {
+        Some(np) => (
+            np.position.as_secs_f64() / np.track.duration.as_secs_f64().max(1.0),
+            np.volume,
+            np.playing,
+        ),
+        None => (0.0, 0, false),
     };
 
-    frame.render_widget(
-        Paragraph::new(track_text).style(Style::default().fg(WHITE).bold()),
-        chunks[0],
-    );
+    let track_line = match &app.now_playing {
+        Some(np) => {
+            let (icon, icon_color) = if np.playing {
+                ("▶", GREEN)
+            } else {
+                ("❚❚", YELLOW)
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!("{icon} "),
+                    Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    np.track.title.clone(),
+                    Style::default().fg(WHITE).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  —  ", Style::default().fg(DARK_GRAY)),
+                Span::styled(np.track.artist.clone(), Style::default().fg(GRAY)),
+            ])
+        }
+        None => Line::from(Span::styled(
+            "No track selected",
+            Style::default()
+                .fg(DARK_GRAY)
+                .add_modifier(Modifier::ITALIC),
+        )),
+    };
+    frame.render_widget(Paragraph::new(track_line), chunks[0]);
 
-    let bar_width = chunks[1].width.saturating_sub(20) as f64;
-    let filled = (progress * bar_width).round() as usize;
-    let bar: String = "▓".repeat(filled) + &"░".repeat(bar_width as usize - filled);
     let pos = app
         .now_playing
         .as_ref()
@@ -1083,15 +1150,27 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         .as_ref()
         .map(|np| format_duration(np.track.duration))
         .unwrap_or_else(|| "00:00".to_string());
+    let volume_label = format!("vol {volume}%");
+    // Time + volume labels plus the spaces between them; the rest is the bar.
+    let reserved = pos.chars().count() + dur.chars().count() + volume_label.chars().count() + 5;
+    let bar_width = usize::from(chunks[1].width).saturating_sub(reserved);
+    let filled = ((progress.clamp(0.0, 1.0) * bar_width as f64).round() as usize).min(bar_width);
     let progress_line = Line::from(vec![
-        Span::styled(pos, Style::default().fg(GRAY)),
-        Span::styled(format!(" {bar} "), Style::default().fg(CYAN)),
-        Span::styled(dur, Style::default().fg(GRAY)),
-        Span::styled(format!("   Vol: {volume}%"), Style::default().fg(YELLOW)),
+        Span::styled(pos, Style::default().fg(WHITE)),
+        Span::raw(" "),
+        Span::styled("█".repeat(filled), Style::default().fg(CYAN)),
+        Span::styled(
+            "░".repeat(bar_width.saturating_sub(filled)),
+            Style::default().fg(DARK_GRAY),
+        ),
+        Span::raw(" "),
+        Span::styled(dur, Style::default().fg(WHITE)),
+        Span::styled(format!("   {volume_label}"), Style::default().fg(YELLOW)),
     ]);
     frame.render_widget(Paragraph::new(progress_line), chunks[1]);
 
     let state = if playing { "PLAYING" } else { "PAUSED" };
+    let state_color = if playing { GREEN } else { YELLOW };
     let keys = Line::from(vec![
         Span::styled(" [Space] ", Style::default().fg(YELLOW)),
         Span::raw("play/pause"),
@@ -1145,7 +1224,12 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         Span::raw("help"),
         Span::styled(" [q] ", Style::default().fg(YELLOW)),
         Span::raw("quit"),
-        Span::styled(format!("  {state}"), Style::default().fg(DARK_GRAY)),
+        Span::styled(
+            format!("  {state} "),
+            Style::default()
+                .fg(state_color)
+                .add_modifier(Modifier::BOLD),
+        ),
     ]);
     frame.render_widget(
         Paragraph::new(keys).style(Style::default().fg(GRAY)),
@@ -1203,8 +1287,7 @@ fn render_playlist_picker(frame: &mut Frame, area: Rect, app: &App) {
         Style::default().fg(DARK_GRAY),
     )));
 
-    let widget =
-        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Playlists "));
+    let widget = Paragraph::new(lines).block(panel(" Playlists ", true));
     frame.render_widget(ratatui::widgets::Clear, popup);
     Widget::render(widget, popup, frame.buffer_mut());
 }
@@ -1237,11 +1320,7 @@ fn render_prompt(frame: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(DARK_GRAY),
         )),
     ];
-    let widget = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Edit playlist "),
-    );
+    let widget = Paragraph::new(lines).block(panel(" Edit playlist ", true));
     frame.render_widget(ratatui::widgets::Clear, popup);
     Widget::render(widget, popup, frame.buffer_mut());
 }
@@ -1257,17 +1336,24 @@ fn render_equalizer(frame: &mut Frame, area: Rect, app: &App) {
 
     let mut lines = vec![
         Line::from(vec![
-            Span::styled(" Equalizer ", Style::default().fg(CYAN).bold()),
+            Span::styled(" Status  ", Style::default().fg(DARK_GRAY)),
             Span::styled(
-                if settings.enabled { "ON" } else { "OFF" },
+                if settings.enabled {
+                    "Enabled"
+                } else {
+                    "Bypassed"
+                },
                 Style::default()
-                    .fg(if settings.enabled { YELLOW } else { DARK_GRAY })
-                    .bold(),
+                    .fg(if settings.enabled { GREEN } else { DARK_GRAY })
+                    .add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![
-            Span::styled(" Preset: ", Style::default().fg(GRAY)),
-            Span::styled(settings.preset.name(), Style::default().fg(YELLOW).bold()),
+            Span::styled(" Preset  ", Style::default().fg(DARK_GRAY)),
+            Span::styled(
+                settings.preset.name(),
+                Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
+            ),
             Span::styled("   p/P cycle", Style::default().fg(DARK_GRAY)),
         ]),
         Line::from(""),
@@ -1299,12 +1385,7 @@ fn render_equalizer(frame: &mut Frame, area: Rect, app: &App) {
         Style::default().fg(DARK_GRAY),
     )));
 
-    let widget = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Equalizer ")
-            .style(Style::default().fg(WHITE)),
-    );
+    let widget = Paragraph::new(lines).block(panel(" Equalizer ", true));
     frame.render_widget(ratatui::widgets::Clear, popup);
     Widget::render(widget, popup, frame.buffer_mut());
 }
@@ -1337,8 +1418,8 @@ fn render_help(frame: &mut Frame, area: Rect) {
 
     let help_text = Text::from(vec![
         Line::from(Span::styled(
-            " termify keybindings ",
-            Style::default().fg(CYAN).bold(),
+            " Quick reference ",
+            Style::default().fg(GRAY).add_modifier(Modifier::ITALIC),
         )),
         Line::from(""),
         Line::from("  j / ↓       Move down (select lyric line on Lyrics tab)"),
@@ -1382,12 +1463,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         )),
     ]);
 
-    let widget = Paragraph::new(help_text).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Help ")
-            .style(Style::default().fg(WHITE)),
-    );
+    let widget = Paragraph::new(help_text).block(panel(" Help ", true));
     frame.render_widget(ratatui::widgets::Clear, popup);
     Widget::render(widget, popup, frame.buffer_mut());
 }
