@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use futures::StreamExt;
 use ratatui::layout::{Rect, Size};
 use ratatui::widgets::ListState;
 use ratatui_image::picker::Picker;
@@ -21,6 +23,9 @@ const LOAD_WATCHDOG: Duration = Duration::from_secs(25);
 /// Key preflight already retries four times; one extra full load covers the
 /// case where librespot's own single key request loses a race.
 const MAX_LOAD_ATTEMPTS: u8 = 2;
+/// How many upcoming queue tracks get their lyrics and translations preloaded.
+/// Bounded so opening a large playlist does not flood LRCLIB/Google Translate.
+const QUEUE_PRELOAD_LIMIT: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -544,6 +549,16 @@ pub enum Action {
     ControllerQueue {
         result: Result<Vec<Track>, String>,
     },
+    /// Quietly cached lyrics for an upcoming queue track (never alters status).
+    QueueLyricsLoaded {
+        uri: String,
+        result: Result<Option<crate::lyrics::Lyrics>, String>,
+    },
+    /// Quietly cached translation for an upcoming queue track (never alters status).
+    QueueTranslationLoaded {
+        uri: String,
+        result: Result<Vec<String>, String>,
+    },
     LyricsLoaded {
         uri: String,
         result: Result<Option<crate::lyrics::Lyrics>, String>,
@@ -661,6 +676,9 @@ pub struct App {
     pub translations: std::collections::HashMap<String, Vec<String>>,
     pub translate_lyrics: bool,
     pub translation_loading: bool,
+    /// URIs currently being fetched by the queue preloader, so repeated queue
+    /// refreshes never start duplicate lyrics/translation requests.
+    preload_in_flight: Arc<StdMutex<HashSet<String>>>,
     pub shuffle: bool,
     pub repeat: RepeatMode,
     /// Playback order as indices into `tracks`; identity when shuffle is off.
@@ -810,6 +828,7 @@ impl App {
             translations: std::collections::HashMap::new(),
             translate_lyrics: false,
             translation_loading: false,
+            preload_in_flight: Arc::new(StdMutex::new(HashSet::new())),
             shuffle: false,
             repeat: RepeatMode::Off,
             play_order: Vec::new(),
@@ -1171,6 +1190,7 @@ impl App {
             self.queue_cursor = self.play_position();
             self.load_cover_art(&track);
             self.fetch_lyrics(&track);
+            self.preload_queue_translations();
             self.refresh_controller_queue();
         }
         self.sync_lyric_cursor();
@@ -2667,11 +2687,62 @@ impl App {
                     self.queue_cursor = self
                         .queue_cursor
                         .min(self.controller_queue.len().saturating_sub(1));
+                    self.preload_queue_translations();
                 }
                 Err(err) => {
                     self.status = format!("Controller queue unavailable: {err}");
                 }
             },
+            Action::QueueLyricsLoaded { uri, result } => {
+                if let Ok(lyrics) = result {
+                    match &lyrics {
+                        Some(lyrics) => {
+                            self.no_lyrics.remove(&uri);
+                            self.persist_lyrics_cache(&uri, &Some(lyrics.clone()));
+                            self.lyrics.insert(uri.clone(), lyrics.clone());
+                        }
+                        None => {
+                            self.no_lyrics.insert(uri.clone());
+                            self.persist_lyrics_cache(&uri, &None);
+                        }
+                    }
+                    if self
+                        .now_playing
+                        .as_ref()
+                        .is_some_and(|np| np.track.uri == uri)
+                    {
+                        self.lyrics_loading = false;
+                        self.status = if lyrics.is_some() {
+                            "Lyrics loaded"
+                        } else {
+                            "No lyrics found for this track"
+                        }
+                        .to_string();
+                        self.sync_lyric_cursor();
+                        if self.translate_lyrics && !self.translations.contains_key(&uri) {
+                            self.fetch_translation(&uri);
+                        }
+                    }
+                    self.preload_queue_translations();
+                }
+            }
+            Action::QueueTranslationLoaded { uri, result } => {
+                if let Ok(lines) = result {
+                    self.translations.insert(uri.clone(), lines);
+                    if let Some(lyrics) = self.lyrics.get(&uri).cloned() {
+                        self.persist_lyrics_cache(&uri, &Some(lyrics));
+                    }
+                    if self
+                        .now_playing
+                        .as_ref()
+                        .is_some_and(|np| np.track.uri == uri)
+                    {
+                        self.translation_loading = false;
+                        self.status = "Translation on".to_string();
+                    }
+                    self.preload_queue_translations();
+                }
+            }
             Action::PlayerPlaying { .. }
             | Action::PlayerPaused { .. }
             | Action::PlayerPosition { .. } => {}
@@ -3670,6 +3741,7 @@ impl App {
         } else {
             Some(0)
         });
+        self.preload_queue_translations();
     }
 
     /// Build the order used by next/prev. With shuffle on, the current track is
@@ -3703,6 +3775,7 @@ impl App {
         if self.playback_mode == PlaybackMode::Controller {
             self.send_controller_command(crate::api::ControllerCommand::Shuffle(self.shuffle));
         }
+        self.preload_queue_translations();
     }
 
     fn toggle_repeat(&mut self) {
@@ -3845,6 +3918,7 @@ impl App {
             } else {
                 self.fetch_translation(&uri);
             }
+            self.preload_queue_translations();
         } else {
             self.status = "Showing original lyrics".to_string();
         }
@@ -4256,6 +4330,7 @@ impl App {
         // Load UI metadata after the playback command is issued.
         self.load_cover_art(&track);
         self.fetch_lyrics(&track);
+        self.preload_queue_translations();
     }
 
     fn toggle_play(&mut self) {
@@ -4779,7 +4854,150 @@ impl App {
         });
     }
 
+    /// Preload lyrics and their English translations for upcoming queue tracks
+    /// so skipping to the next song shows translated lyrics immediately.
+    /// Only runs while signed in with translation enabled: no background
+    /// network work in offline/demo mode or when translations are off.
+    pub fn preload_queue_translations(&self) {
+        if !self.translate_lyrics || self.api_client.is_none() {
+            return;
+        }
+        enum Job {
+            Fetch {
+                track: Track,
+            },
+            Translate {
+                uri: String,
+                lyrics: crate::lyrics::Lyrics,
+            },
+        }
+        let mut jobs = Vec::new();
+        {
+            let mut in_flight = self
+                .preload_in_flight
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            for track in self.upcoming_queue_tracks() {
+                if in_flight.contains(&track.uri) {
+                    continue;
+                }
+                let job = match self.lyrics.get(&track.uri) {
+                    Some(lyrics) if !self.translations.contains_key(&track.uri) => Job::Translate {
+                        uri: track.uri.clone(),
+                        lyrics: lyrics.clone(),
+                    },
+                    None if !self.no_lyrics.contains(&track.uri) => Job::Fetch { track },
+                    _ => continue,
+                };
+                let uri = match &job {
+                    Job::Fetch { track } => &track.uri,
+                    Job::Translate { uri, .. } => uri,
+                };
+                in_flight.insert(uri.clone());
+                jobs.push(job);
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let http = self.http_client.clone();
+        let in_flight = self.preload_in_flight.clone();
+        tokio::spawn(async move {
+            futures::stream::iter(jobs)
+                .for_each_concurrent(3, |job| {
+                    let tx = tx.clone();
+                    let http = http.clone();
+                    let in_flight = in_flight.clone();
+                    async move {
+                        let (uri, lyrics) = match job {
+                            Job::Fetch { track } => {
+                                let uri = track.uri.clone();
+                                let result = crate::lyrics::fetch(&http, &track)
+                                    .await
+                                    .map_err(|err| format!("{err:#}"));
+                                let lyrics = result.as_ref().ok().and_then(|l| l.clone());
+                                let _ = tx
+                                    .send(Action::QueueLyricsLoaded {
+                                        uri: uri.clone(),
+                                        result,
+                                    })
+                                    .await;
+                                (uri, lyrics)
+                            }
+                            Job::Translate { uri, lyrics } => (uri, Some(lyrics)),
+                        };
+                        if let Some(lyrics) = lyrics {
+                            let result = crate::lyrics::translate_lines(&http, &lyrics.lines, "en")
+                                .await
+                                .map_err(|err| format!("{err:#}"));
+                            let _ = tx
+                                .send(Action::QueueTranslationLoaded {
+                                    uri: uri.clone(),
+                                    result,
+                                })
+                                .await;
+                        }
+                        in_flight
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .remove(&uri);
+                    }
+                })
+                .await;
+        });
+    }
+
+    /// Upcoming tracks in the active queue, starting just after the current
+    /// song. In controller mode this is Spotify's queue; otherwise the local
+    /// play order is used.
+    fn upcoming_queue_tracks(&self) -> Vec<Track> {
+        let current_uri = self.now_playing.as_ref().map(|np| np.track.uri.as_str());
+        if self.playback_mode == PlaybackMode::Controller {
+            let start = current_uri
+                .and_then(|uri| self.controller_queue.iter().position(|t| t.uri == uri))
+                .map(|pos| pos + 1)
+                .unwrap_or(0);
+            return self
+                .controller_queue
+                .iter()
+                .skip(start)
+                .filter(|track| Some(track.uri.as_str()) != current_uri)
+                .take(QUEUE_PRELOAD_LIMIT)
+                .cloned()
+                .collect();
+        }
+        let order = if self.play_order.len() == self.tracks.len() {
+            self.play_order.clone()
+        } else {
+            (0..self.tracks.len()).collect()
+        };
+        let start = current_uri
+            .and_then(|uri| {
+                order
+                    .iter()
+                    .position(|&idx| self.tracks.get(idx).is_some_and(|t| t.uri == uri))
+            })
+            .map(|pos| pos + 1)
+            .unwrap_or_else(|| self.play_position().min(order.len()));
+        order
+            .into_iter()
+            .skip(start)
+            .filter_map(|idx| self.tracks.get(idx).cloned())
+            .filter(|track| Some(track.uri.as_str()) != current_uri)
+            .take(QUEUE_PRELOAD_LIMIT)
+            .collect()
+    }
+
     pub fn fetch_lyrics(&mut self, track: &Track) {
+        if self
+            .preload_in_flight
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .contains(&track.uri)
+        {
+            return;
+        }
         if self.lyrics.contains_key(&track.uri) {
             if self.translate_lyrics && !self.translations.contains_key(&track.uri) {
                 self.fetch_translation(&track.uri);
@@ -4814,6 +5032,18 @@ impl App {
         if self.translations.contains_key(uri) {
             // Downloaded tracks already carry a saved translation.
             self.status = "Translation on".to_string();
+            return;
+        }
+        if self
+            .preload_in_flight
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .contains(uri)
+        {
+            // The queue preloader is already translating this track; its result
+            // arrives as `Action::QueueTranslationLoaded`.
+            self.translation_loading = true;
+            self.status = "Translating lyrics...".to_string();
             return;
         }
         self.translation_loading = true;
@@ -6409,7 +6639,13 @@ mod tests {
     }
 
     fn stub_lyrics(app: &mut App) {
-        for track in &app.tracks {
+        for track in app.tracks.clone() {
+            stub_lyrics_for(app, &[track]);
+        }
+    }
+
+    fn stub_lyrics_for(app: &mut App, tracks: &[Track]) {
+        for track in tracks {
             app.lyrics.insert(
                 track.uri.clone(),
                 crate::lyrics::Lyrics {
@@ -6546,5 +6782,169 @@ mod tests {
             .unwrap();
         assert_eq!(app.list_state.selected(), selection_before);
         assert!(app.status.contains("Controlling playback"));
+    }
+
+    fn signed_in_test_app() -> App {
+        let mut app = test_app();
+        app.api_client = Some(std::sync::Arc::new(rspotify::AuthCodePkceSpotify::default()));
+        app
+    }
+
+    #[tokio::test]
+    async fn queue_preload_candidates_skip_current_and_are_bounded() {
+        let mut app = signed_in_test_app();
+        app.set_controller_mode();
+        app.translate_lyrics = true;
+        let remote: Vec<Track> = (0..14)
+            .map(|i| Track {
+                title: format!("Remote {i}"),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                duration: Duration::from_secs(120),
+                uri: format!("spotify:track:remote{i}"),
+                art_url: None,
+                added_by: None,
+            })
+            .collect();
+        app.controller_queue = remote.clone();
+        app.now_playing = Some(NowPlaying {
+            track: remote[2].clone(),
+            position: Duration::ZERO,
+            playing: true,
+            volume: 60,
+        });
+
+        let upcoming = app.upcoming_queue_tracks();
+        assert_eq!(upcoming.len(), QUEUE_PRELOAD_LIMIT);
+        assert_eq!(upcoming[0].uri, remote[3].uri);
+        assert_eq!(upcoming.last().unwrap().uri, remote[12].uri);
+
+        app.now_playing = None;
+        assert_eq!(app.upcoming_queue_tracks()[0].uri, remote[0].uri);
+    }
+
+    #[tokio::test]
+    async fn queue_preload_schedules_upcoming_translations_without_spamming() {
+        let mut app = signed_in_test_app();
+        app.set_controller_mode();
+        app.translate_lyrics = true;
+        let remote = demo_tracks()[..3].to_vec();
+        app.controller_queue = remote.clone();
+        app.now_playing = Some(NowPlaying {
+            track: remote[0].clone(),
+            position: Duration::ZERO,
+            playing: true,
+            volume: 60,
+        });
+        stub_lyrics_for(&mut app, &remote);
+        // Translate-only jobs for the two upcoming tracks; no LRCLIB fetch.
+        app.preload_queue_translations();
+        let in_flight = app
+            .preload_in_flight
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        assert_eq!(in_flight.len(), 2);
+        assert!(in_flight.contains(&remote[1].uri));
+        assert!(in_flight.contains(&remote[2].uri));
+        assert!(!in_flight.contains(&remote[0].uri));
+
+        // A repeated queue refresh must not schedule duplicates.
+        app.preload_queue_translations();
+        assert_eq!(
+            *app.preload_in_flight
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()),
+            in_flight
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_preload_results_are_quiet_until_the_track_becomes_current() {
+        let mut app = test_app();
+        app.set_controller_mode();
+        app.translate_lyrics = true;
+        let remote = demo_tracks()[..2].to_vec();
+        stub_lyrics_for(&mut app, &remote);
+        app.translations
+            .insert(remote[0].uri.clone(), vec!["Original".into()]);
+        app.handle_action(Action::ControllerState {
+            result: Ok(Some(controller_state(remote[0].clone()))),
+        })
+        .unwrap();
+        let status_before = app.status.clone();
+
+        app.handle_action(Action::QueueLyricsLoaded {
+            uri: remote[1].uri.clone(),
+            result: Ok(Some(crate::lyrics::Lyrics {
+                lines: Vec::new(),
+                synced: true,
+                source: "test".into(),
+            })),
+        })
+        .unwrap();
+        app.handle_action(Action::QueueTranslationLoaded {
+            uri: remote[1].uri.clone(),
+            result: Ok(vec!["Hallo".into()]),
+        })
+        .unwrap();
+
+        assert_eq!(app.status, status_before);
+        assert!(!app.lyrics_loading);
+        assert!(!app.translation_loading);
+        assert_eq!(
+            app.translations.get(&remote[1].uri),
+            Some(&vec!["Hallo".into()])
+        );
+
+        // Switching to the preloaded track needs no further network work.
+        app.handle_action(Action::ControllerState {
+            result: Ok(Some(controller_state(remote[1].clone()))),
+        })
+        .unwrap();
+        assert!(!app.lyrics_loading);
+        assert_eq!(app.status, "Playing on Living Room");
+        assert_eq!(
+            app.translations.get(&remote[1].uri),
+            Some(&vec!["Hallo".into()])
+        );
+
+        // If the current track's preload finishes after a skip, clear loading.
+        app.translation_loading = true;
+        app.handle_action(Action::QueueTranslationLoaded {
+            uri: remote[1].uri.clone(),
+            result: Ok(vec!["Hallo".into()]),
+        })
+        .unwrap();
+        assert!(!app.translation_loading);
+        assert_eq!(app.status, "Translation on");
+    }
+
+    #[tokio::test]
+    async fn toggling_translation_starts_queue_preload() {
+        let mut app = signed_in_test_app();
+        app.set_controller_mode();
+        app.tab = Tab::Lyrics;
+        let remote = demo_tracks()[..3].to_vec();
+        app.controller_queue = remote.clone();
+        app.now_playing = Some(NowPlaying {
+            track: remote[0].clone(),
+            position: Duration::ZERO,
+            playing: true,
+            volume: 60,
+        });
+        stub_lyrics_for(&mut app, &remote);
+        app.translations
+            .insert(remote[0].uri.clone(), vec!["Current translation".into()]);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.translate_lyrics);
+        let in_flight = app
+            .preload_in_flight
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        assert!(in_flight.contains(&remote[1].uri));
+        assert!(in_flight.contains(&remote[2].uri));
     }
 }

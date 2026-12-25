@@ -221,6 +221,12 @@ track also writes its lyrics and translation to this file, so `t` works without
 a network connection for saved tracks; tracks fetched online without a download
 still regenerate their translation when the app restarts.
 
+With translations enabled (`t`), termify preloads the lyrics and English
+translations of the next 10 tracks in the active queue in the background, so
+skipping to the next song shows translated lyrics immediately. These results are
+cached quietly without changing the status line, and background failures are
+retried on demand.
+
 ## Offline listening
 
 ### Where downloads are saved
