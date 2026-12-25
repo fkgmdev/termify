@@ -910,6 +910,62 @@ pub async fn controller_command(
     Ok(())
 }
 
+fn tracks_from_playable_items(items: impl IntoIterator<Item = PlayableItem>) -> Vec<Track> {
+    let mut tracks = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        if let Some(track) = track_from_playable(&item)
+            && seen.insert(track.uri.clone())
+        {
+            tracks.push(track);
+        }
+    }
+    tracks
+}
+
+/// Fetch the active Spotify session's queue (currently playing track followed
+/// by upcoming tracks), used by the Queue tab in `--controller` mode.
+pub async fn controller_queue(client: &AuthCodePkceSpotify) -> Result<Vec<Track>> {
+    let state = client
+        .current_user_queue()
+        .await
+        .map_err(map_playback_error)
+        .context("reading playback queue failed")?;
+    let items = state
+        .currently_playing
+        .into_iter()
+        .chain(state.queue)
+        .collect::<Vec<_>>();
+    let tracks = tracks_from_playable_items(items);
+    if tracks.len() >= 2 {
+        return Ok(tracks);
+    }
+
+    // Some contexts do not populate the queue endpoint; fall back to the active
+    // playlist/album so the Queue tab still shows what the device is playing.
+    let playback = client
+        .current_playback(None, None::<Vec<&rspotify::model::AdditionalType>>)
+        .await
+        .map_err(map_playback_error)
+        .ok()
+        .flatten();
+    if let Some(context) = playback.and_then(|state| state.context) {
+        let context_tracks = if let Ok(id) = PlaylistId::from_id_or_uri(&context.uri) {
+            playlist_details(client, id.id()).await.ok().map(|(_, t)| t)
+        } else if let Ok(id) = AlbumId::from_id_or_uri(&context.uri) {
+            album_details(client, id.id()).await.ok().map(|(_, t)| t)
+        } else {
+            None
+        };
+        if let Some(context_tracks) = context_tracks
+            && !context_tracks.is_empty()
+        {
+            return Ok(context_tracks);
+        }
+    }
+    Ok(tracks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -994,6 +1050,31 @@ mod tests {
             name: name.to_string(),
             preview_url: None,
             track_number: 1,
+        }
+    }
+
+    #[allow(deprecated)]
+    fn full_queue_track(id: &str, name: &str) -> FullTrack {
+        FullTrack {
+            album: simplified_album(Some("album"), "Album", vec![], vec![]),
+            artists: vec![simplified_artist(Some("artist"), "Artist")],
+            available_markets: Vec::new(),
+            disc_number: 1,
+            duration: chrono::TimeDelta::seconds(180),
+            explicit: false,
+            external_ids: HashMap::new(),
+            external_urls: HashMap::new(),
+            href: None,
+            id: Some(TrackId::from_id(id.to_string()).unwrap()),
+            is_local: false,
+            is_playable: None,
+            linked_from: None,
+            restrictions: None,
+            name: name.to_string(),
+            popularity: 0,
+            preview_url: None,
+            track_number: 1,
+            r#type: rspotify::model::Type::Track,
         }
     }
 
@@ -1194,6 +1275,22 @@ mod tests {
         assert_eq!(plan.add, uris(&["a"]));
         // The surviving copy is appended after b, so b moves to the end.
         assert_eq!(plan.moves, vec![(0, 1)]);
+    }
+
+    #[test]
+    fn controller_queue_keeps_current_first_and_deduplicates() {
+        let tracks = tracks_from_playable_items([
+            PlayableItem::Track(full_queue_track("one", "Current")),
+            PlayableItem::Unknown(serde_json::json!({})),
+            PlayableItem::Track(full_queue_track("two", "Next")),
+            PlayableItem::Track(full_queue_track("one", "Current")),
+            PlayableItem::Track(full_queue_track("three", "Later")),
+        ]);
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].uri, "spotify:track:one");
+        assert_eq!(tracks[0].title, "Current");
+        assert_eq!(tracks[1].uri, "spotify:track:two");
+        assert_eq!(tracks[2].uri, "spotify:track:three");
     }
 
     #[test]

@@ -540,6 +540,10 @@ pub enum Action {
     ControllerCommandFinished {
         result: Result<(), String>,
     },
+    /// Upcoming tracks from the active Spotify device's queue.
+    ControllerQueue {
+        result: Result<Vec<Track>, String>,
+    },
     LyricsLoaded {
         uri: String,
         result: Result<Option<crate::lyrics::Lyrics>, String>,
@@ -661,7 +665,10 @@ pub struct App {
     pub repeat: RepeatMode,
     /// Playback order as indices into `tracks`; identity when shuffle is off.
     pub play_order: Vec<usize>,
-    /// Selected row on the Queue tab, as a position in `play_order`.
+    /// Spotify's active session queue in `--controller` mode (current + upcoming).
+    pub controller_queue: Vec<Track>,
+    /// Selected row on the Queue tab, as a position in `play_order` (or in
+    /// `controller_queue` when controlling a remote session).
     pub queue_cursor: usize,
     /// Tracks known to have no lyrics, persisted with the cache to avoid
     /// repeating failed LRCLIB lookups after a restart.
@@ -806,6 +813,7 @@ impl App {
             shuffle: false,
             repeat: RepeatMode::Off,
             play_order: Vec::new(),
+            controller_queue: Vec::new(),
             queue_cursor: 0,
             art,
             playlist_art,
@@ -1080,7 +1088,26 @@ impl App {
         self.load_started = None;
         self.needs_reload = false;
         self.status = "Controller mode — waiting for active Spotify device...".to_string();
+        self.refresh_controller_queue();
         self.load_playlists();
+    }
+
+    /// Fetch the active Spotify device's queue so the Queue tab reflects what
+    /// the official client is actually playing, not just local search results.
+    pub fn refresh_controller_queue(&self) {
+        if self.playback_mode != PlaybackMode::Controller {
+            return;
+        }
+        let Some(client) = self.api_client.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = crate::api::controller_queue(&client)
+                .await
+                .map_err(|err| format!("{err:#}"));
+            let _ = tx.send(Action::ControllerQueue { result }).await;
+        });
     }
 
     /// Dispatch a playback command to the active Spotify device in controller
@@ -1144,6 +1171,7 @@ impl App {
             self.queue_cursor = self.play_position();
             self.load_cover_art(&track);
             self.fetch_lyrics(&track);
+            self.refresh_controller_queue();
         }
         self.sync_lyric_cursor();
     }
@@ -2633,6 +2661,17 @@ impl App {
                     self.set_error(format!("Controller: {err}"));
                 }
             }
+            Action::ControllerQueue { result } => match result {
+                Ok(tracks) => {
+                    self.controller_queue = tracks;
+                    self.queue_cursor = self
+                        .queue_cursor
+                        .min(self.controller_queue.len().saturating_sub(1));
+                }
+                Err(err) => {
+                    self.status = format!("Controller queue unavailable: {err}");
+                }
+            },
             Action::PlayerPlaying { .. }
             | Action::PlayerPaused { .. }
             | Action::PlayerPosition { .. } => {}
@@ -2967,7 +3006,7 @@ impl App {
                         .map_or(0, |l| l.lines.len().saturating_sub(1));
                     self.set_lyric_cursor(last);
                 }
-                Tab::Queue => self.queue_cursor = self.play_order.len().saturating_sub(1),
+                Tab::Queue => self.queue_cursor = self.queue_len().saturating_sub(1),
                 _ if self.list_len() > 0 => self.move_to(self.list_len() - 1),
                 _ => {}
             },
@@ -3000,7 +3039,12 @@ impl App {
                 } else {
                     self.tab.next()
                 };
-                if self.tab == Tab::Downloads {
+                if self.tab == Tab::Queue {
+                    if self.playback_mode == PlaybackMode::Controller {
+                        self.refresh_controller_queue();
+                    }
+                    self.status = format!("Tab: {}", self.tab.title());
+                } else if self.tab == Tab::Downloads {
                     self.load_downloaded_tracks();
                 } else if self.tab == Tab::Playlists {
                     self.load_selected_playlist_cover();
@@ -3044,7 +3088,12 @@ impl App {
             KeyCode::Char('Q') => {
                 self.tab = Tab::Queue;
                 self.sync_current_art();
-                self.status = "Queue — J/K to move tracks".to_string();
+                if self.playback_mode == PlaybackMode::Controller {
+                    self.refresh_controller_queue();
+                    self.status = "Spotify queue — Enter plays the selected track".to_string();
+                } else {
+                    self.status = "Queue — J/K to move tracks".to_string();
+                }
             }
             KeyCode::Char('o') => self.show_downloads(),
             KeyCode::Char('d') => self.download_selected(),
@@ -3553,17 +3602,32 @@ impl App {
         self.status = format!("Jumped to {} — {}", format_duration(target), text);
     }
 
+    /// Length of the list rendered by the Queue tab for the active backend.
+    fn queue_len(&self) -> usize {
+        if self.playback_mode == PlaybackMode::Controller {
+            self.controller_queue.len()
+        } else {
+            self.play_order.len()
+        }
+    }
+
     fn move_queue_cursor(&mut self, delta: i32) {
-        if self.play_order.is_empty() {
+        let len = self.queue_len();
+        if len == 0 {
             return;
         }
-        self.queue_cursor =
-            (self.queue_cursor as i32 + delta).clamp(0, self.play_order.len() as i32 - 1) as usize;
+        self.queue_cursor = (self.queue_cursor as i32 + delta).clamp(0, len as i32 - 1) as usize;
     }
 
     /// Swap the selected queue entry with its neighbour so it plays earlier or
-    /// later. The cursor follows the moved track.
+    /// later. The cursor follows the moved track. Spotify's remote queue is
+    /// not locally reorderable.
     fn reorder_queue(&mut self, delta: i32) {
+        if self.playback_mode == PlaybackMode::Controller {
+            self.move_queue_cursor(delta);
+            self.status = "Queue order is managed by the active Spotify device".to_string();
+            return;
+        }
         if self.play_order.len() < 2 {
             return;
         }
@@ -3579,6 +3643,16 @@ impl App {
 
     /// Play the track at the queue cursor by pointing the list selection at it.
     fn play_queue_item(&mut self) {
+        if self.playback_mode == PlaybackMode::Controller {
+            let Some(track) = self.controller_queue.get(self.queue_cursor).cloned() else {
+                return;
+            };
+            self.send_controller_command(crate::api::ControllerCommand::StartUris(vec![
+                track.uri.clone(),
+            ]));
+            self.status = format!("Controlling playback: {}", track.title);
+            return;
+        }
         let Some(&track_index) = self.play_order.get(self.queue_cursor) else {
             return;
         };
@@ -4501,6 +4575,15 @@ impl App {
 
     /// Start playing a track by URI (used by MPRIS `OpenUri`).
     fn play_uri(&mut self, uri: &str) {
+        if self.playback_mode == PlaybackMode::Controller
+            && let Some(track) = self.controller_queue.iter().find(|track| track.uri == uri)
+        {
+            self.send_controller_command(crate::api::ControllerCommand::StartUris(vec![
+                uri.to_string(),
+            ]));
+            self.status = format!("Controlling playback: {}", track.title);
+            return;
+        }
         let Some(index) = self.tracks.iter().position(|track| track.uri == uri) else {
             self.status = format!("Unknown track: {uri}");
             return;
@@ -6426,5 +6509,42 @@ mod tests {
             app.now_playing.as_ref().unwrap().track.uri,
             "spotify:track:test3"
         );
+    }
+
+    #[tokio::test]
+    async fn controller_queue_populates_from_spotify_without_local_tracks() {
+        let mut app = test_app();
+        app.set_controller_mode();
+        assert!(app.tracks.is_empty());
+
+        let remote = demo_tracks()[..3].to_vec();
+        app.handle_action(Action::ControllerQueue {
+            result: Ok(remote.clone()),
+        })
+        .unwrap();
+        assert_eq!(app.controller_queue.len(), 3);
+        assert_eq!(app.queue_len(), 3);
+
+        app.handle_action(Action::ControllerState {
+            result: Ok(Some(controller_state(remote[1].clone()))),
+        })
+        .unwrap();
+        assert_eq!(app.now_playing.as_ref().unwrap().track.uri, remote[1].uri);
+
+        // Cursor navigation and Enter operate on the remote queue, leaving the
+        // local track list and play order alone.
+        app.tab = Tab::Queue;
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.queue_cursor, 1);
+        app.handle_key(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.queue_cursor, 2);
+        assert!(app.play_order.is_empty());
+        let selection_before = app.list_state.selected();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert_eq!(app.list_state.selected(), selection_before);
+        assert!(app.status.contains("Controlling playback"));
     }
 }

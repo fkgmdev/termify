@@ -7,7 +7,7 @@ use ratatui::widgets::{
 };
 use ratatui_image::protocol::Protocol;
 
-use super::app::{App, RepeatMode, Tab, format_duration, lyric_scroll_offset};
+use super::app::{App, RepeatMode, Tab, Track, format_duration, lyric_scroll_offset};
 use crate::art::{self, CoverArt};
 use crate::eq::{BANDS, MAX_GAIN_DB, MIN_GAIN_DB};
 
@@ -157,8 +157,23 @@ fn render_main(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn render_queue_pane(frame: &mut Frame, area: Rect, app: &App) {
-    let mode = if app.shuffle { " (shuffled)" } else { "" };
-    let block = panel(format!(" Queue — {} tracks{mode} ", app.tracks.len()), true);
+    let controller = app.playback_mode == super::app::PlaybackMode::Controller;
+    let tracks: Vec<&Track> = if controller {
+        app.controller_queue.iter().collect()
+    } else {
+        app.play_order
+            .iter()
+            .filter_map(|&index| app.tracks.get(index))
+            .collect()
+    };
+    let mode = if controller {
+        " (Spotify)"
+    } else if app.shuffle {
+        " (shuffled)"
+    } else {
+        ""
+    };
+    let block = panel(format!(" Queue — {} tracks{mode} ", tracks.len()), true);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -168,19 +183,21 @@ fn render_queue_pane(frame: &mut Frame, area: Rect, app: &App) {
         render_cover(frame, art_area, &app.art, app.art_enabled);
     }
 
-    let items: Vec<ListItem> = if app.play_order.is_empty() {
+    let items: Vec<ListItem> = if tracks.is_empty() {
+        let empty = if controller {
+            " Waiting for the active Spotify device's queue "
+        } else {
+            " Queue is empty — search for tracks or load a playlist "
+        };
         vec![ListItem::new(Line::from(Span::styled(
-            " Queue is empty — search for tracks or load a playlist ",
+            empty,
             Style::default().fg(DARK_GRAY).italic(),
         )))]
     } else {
-        app.play_order
+        tracks
             .iter()
             .enumerate()
-            .map(|(position, &index)| {
-                let Some(track) = app.tracks.get(index) else {
-                    return ListItem::new(Line::from(" (missing track)"));
-                };
+            .map(|(position, track)| {
                 let is_current = app
                     .now_playing
                     .as_ref()
@@ -205,10 +222,8 @@ fn render_queue_pane(frame: &mut Frame, area: Rect, app: &App) {
         .split(text_area);
 
     let mut state = ListState::default();
-    if !app.play_order.is_empty() {
-        state.select(Some(
-            app.queue_cursor.min(app.play_order.len().saturating_sub(1)),
-        ));
+    if !tracks.is_empty() {
+        state.select(Some(app.queue_cursor.min(tracks.len().saturating_sub(1))));
     }
     let list = List::new(items)
         .highlight_style(
@@ -221,7 +236,11 @@ fn render_queue_pane(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_stateful_widget(list, chunks[0], &mut state);
 
     let hint = Span::styled(
-        " j/k move cursor · J/K move track up/down · Enter play · s shuffle ",
+        if controller {
+            " j/k move cursor · Enter play on active device · Q refresh "
+        } else {
+            " j/k move cursor · J/K move track up/down · Enter play · s shuffle "
+        },
         Style::default().fg(DARK_GRAY),
     );
     frame.render_widget(Paragraph::new(Line::from(hint)), chunks[1]);
@@ -1667,6 +1686,49 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal.draw(|frame| render(frame, &app)).unwrap();
         assert!(buffer_text(&terminal).contains("[CONTROLLER]"));
+    }
+
+    #[test]
+    fn controller_queue_tab_renders_remote_tracks() {
+        let (tx, _rx) = mpsc::channel(8);
+        let mut app = App::new(tx, Picker::halfblocks(), None);
+        app.art_enabled = false;
+        app.playback_mode = super::super::app::PlaybackMode::Controller;
+        app.tab = Tab::Queue;
+        app.controller_queue = vec![
+            Track {
+                title: "Remote Current".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                duration: std::time::Duration::from_secs(120),
+                uri: "spotify:track:current".into(),
+                art_url: None,
+                added_by: None,
+            },
+            Track {
+                title: "Remote Next".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                duration: std::time::Duration::from_secs(180),
+                uri: "spotify:track:next".into(),
+                art_url: None,
+                added_by: None,
+            },
+        ];
+        app.now_playing = Some(super::super::app::NowPlaying {
+            track: app.controller_queue[0].clone(),
+            position: std::time::Duration::from_secs(10),
+            playing: true,
+            volume: 50,
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| render(frame, &app)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("2 tracks (Spotify)"));
+        assert!(text.contains("Remote Current"));
+        assert!(text.contains("Remote Next"));
+        assert!(!text.contains("Queue is empty"));
     }
 
     #[test]

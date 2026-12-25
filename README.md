@@ -335,11 +335,15 @@ token also works in normal local-playback mode.
 
 Playback state (track, position, volume, shuffle and repeat) is polled from the
 active device every second and shown in the footer with a `[CONTROLLER]` badge.
-`Space`, `n`/`p`, `←`/`→`, `+`/`-`, `s`, `r` and selecting a track all send
-commands to that device; `n`/`p` skip in the remote session rather than stepping
-through the local track list. If no device is active, start playback on a
-Spotify device first. Local playback, offline file playback and downloading are
-disabled in this mode.
+The Queue tab (`Q`) loads Spotify's *current + upcoming* queue via
+`/me/player/queue` (falling back to the active playlist/album when that is
+sparse), so playing a playlist in the official client shows its tracks here; it
+refreshes when the track changes or when you press `Q` again.
+`Space`, `n`/`p`, `←`/`→`, `+`/`-`, `s`, `r`, `Enter` on a queue row and
+selecting a track all send commands to that device; `n`/`p` skip in the remote
+session rather than stepping through the local track list. If no device is
+active, start playback on a Spotify device first. Local playback, offline file
+playback, downloading and local queue reordering are disabled in this mode.
 
 ## Albums and artists
 
