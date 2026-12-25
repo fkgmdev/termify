@@ -87,6 +87,9 @@ pub enum PlaybackMode {
     #[default]
     Online,
     Offline,
+    /// `--controller` mode: commands go to the active Spotify device through
+    /// the Web API; this process produces no audio of its own.
+    Controller,
 }
 
 /// Repeat behaviour at the end of a track. `r` cycles through the modes; the
@@ -527,6 +530,15 @@ pub enum Action {
         generation: u64,
         uri: String,
         message: String,
+    },
+    /// Periodic playback snapshot from the active Spotify device in
+    /// `--controller` mode. `Ok(None)` means no active session.
+    ControllerState {
+        result: Result<Option<crate::api::ControllerPlayback>, String>,
+    },
+    /// Result of a Web API playback command sent by `--controller` mode.
+    ControllerCommandFinished {
+        result: Result<(), String>,
     },
     LyricsLoaded {
         uri: String,
@@ -1056,6 +1068,84 @@ impl App {
         } else {
             format!("Offline mode — {} tracks available", self.downloads.len())
         };
+    }
+
+    /// Launch in controller mode: no local audio backend, all playback commands
+    /// go to the active Spotify device through the Web API. Playlists are still
+    /// loaded so the user can browse and start any track on that device.
+    pub fn set_controller_mode(&mut self) {
+        self.playback_mode = PlaybackMode::Controller;
+        self.offline_queue = None;
+        self.position_anchor = None;
+        self.load_started = None;
+        self.needs_reload = false;
+        self.status = "Controller mode — waiting for active Spotify device...".to_string();
+        self.load_playlists();
+    }
+
+    /// Dispatch a playback command to the active Spotify device in controller
+    /// mode. Failures arrive asynchronously as `Action::ControllerCommandFinished`.
+    fn send_controller_command(&self, command: crate::api::ControllerCommand) {
+        if self.playback_mode != PlaybackMode::Controller {
+            return;
+        }
+        let Some(client) = self.api_client.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = crate::api::controller_command(&client, &command)
+                .await
+                .map_err(|err| format!("{err:#}"));
+            let _ = tx.send(Action::ControllerCommandFinished { result }).await;
+        });
+    }
+
+    /// Mirror a playback-state poll from the active Spotify device into the UI.
+    fn apply_controller_state(&mut self, state: crate::api::ControllerPlayback) {
+        let previous_uri = self.now_playing.as_ref().map(|np| np.track.uri.clone());
+        let volume = state
+            .volume
+            .unwrap_or_else(|| self.now_playing.as_ref().map_or(60, |np| np.volume));
+        let track = match state.track {
+            Some(track) => track,
+            None => {
+                self.now_playing = None;
+                self.position_anchor = None;
+                self.status = if state.is_playing {
+                    "Controller — active device is playing an unsupported item".to_string()
+                } else {
+                    "Controller — no active Spotify session".to_string()
+                };
+                return;
+            }
+        };
+        self.now_playing = Some(NowPlaying {
+            track: track.clone(),
+            position: state.progress,
+            playing: state.is_playing,
+            volume,
+        });
+        self.position_anchor = None;
+        self.shuffle = state.shuffle;
+        self.repeat = state.repeat;
+        self.status = format!(
+            "{} on {}",
+            if state.is_playing {
+                "Playing"
+            } else {
+                "Paused"
+            },
+            state.device_name
+        );
+        if previous_uri.as_deref() != Some(track.uri.as_str()) {
+            self.lyrics_auto_scroll = true;
+            self.lyric_cursor = 0;
+            self.queue_cursor = self.play_position();
+            self.load_cover_art(&track);
+            self.fetch_lyrics(&track);
+        }
+        self.sync_lyric_cursor();
     }
 
     fn play_downloaded_track(&mut self) {
@@ -1885,9 +1975,11 @@ impl App {
                             {
                                 ended = np.position >= track.duration;
                             }
-                        } else if let Some(player) = &self.offline_player {
-                            np.position = player.position();
-                            ended = player.is_finished();
+                        } else if self.playback_mode == PlaybackMode::Offline {
+                            if let Some(player) = &self.offline_player {
+                                np.position = player.position();
+                                ended = player.is_finished();
+                            }
                         }
                     }
                 }
@@ -2525,6 +2617,22 @@ impl App {
                 self.playback_failed(format!("Could not play {uri}: {message}"), false);
             }
             Action::OnlinePlaybackFailed { .. } => {}
+            Action::ControllerState { result } => match result {
+                Ok(Some(state)) => self.apply_controller_state(state),
+                Ok(None) => {
+                    self.now_playing = None;
+                    self.position_anchor = None;
+                    self.status = "Controller — no active Spotify session".to_string();
+                }
+                Err(err) => {
+                    self.status = format!("Controller unavailable: {err}");
+                }
+            },
+            Action::ControllerCommandFinished { result } => {
+                if let Err(err) = result {
+                    self.set_error(format!("Controller: {err}"));
+                }
+            }
             Action::PlayerPlaying { .. }
             | Action::PlayerPaused { .. }
             | Action::PlayerPosition { .. } => {}
@@ -3518,6 +3626,9 @@ impl App {
         } else {
             "Shuffle off".to_string()
         };
+        if self.playback_mode == PlaybackMode::Controller {
+            self.send_controller_command(crate::api::ControllerCommand::Shuffle(self.shuffle));
+        }
     }
 
     fn toggle_repeat(&mut self) {
@@ -3531,6 +3642,9 @@ impl App {
         } else {
             format!("Repeat {}", repeat.label())
         };
+        if self.playback_mode == PlaybackMode::Controller {
+            self.send_controller_command(crate::api::ControllerCommand::Repeat(repeat));
+        }
     }
 
     /// End-of-track behaviour, distinct from manual `n`: repeat-one restarts the
@@ -4018,7 +4132,9 @@ impl App {
         let volume = self.now_playing.as_ref().map_or(60, |np| np.volume);
         // Downloaded tracks play from disk, even while signed in. Demo mode has
         // neither backend and stays paused until Space is pressed.
-        let playing = self.player.is_some() || self.downloads.contains(&track.uri);
+        let playing = self.playback_mode == PlaybackMode::Controller
+            || self.player.is_some()
+            || self.downloads.contains(&track.uri);
         self.now_playing = Some(NowPlaying {
             track: track.clone(),
             position: Duration::ZERO,
@@ -4039,7 +4155,9 @@ impl App {
         self.load_attempts = 0;
         match self.play_track(&track, Duration::ZERO) {
             Ok(()) => {
-                self.status = if self.playback_mode == PlaybackMode::Offline {
+                self.status = if self.playback_mode == PlaybackMode::Controller {
+                    format!("Controlling playback: {}", track.title)
+                } else if self.playback_mode == PlaybackMode::Offline {
                     format!("Playing offline copy: {}", track.title)
                 } else if self.player.is_some() {
                     format!("Preparing: {}", track.title)
@@ -4073,6 +4191,25 @@ impl App {
 
     /// Idempotent play/pause used by both keybindings and MPRIS controls.
     fn set_playing(&mut self, playing: bool) {
+        if self.playback_mode == PlaybackMode::Controller {
+            if self
+                .now_playing
+                .as_ref()
+                .is_some_and(|np| np.playing == playing)
+            {
+                return;
+            }
+            if let Some(np) = &mut self.now_playing {
+                np.playing = playing;
+            }
+            self.status = if playing {
+                "Playing (controller)".to_string()
+            } else {
+                "Paused (controller)".to_string()
+            };
+            self.send_controller_command(crate::api::ControllerCommand::SetPlaying(playing));
+            return;
+        }
         let now = Instant::now();
         let anchored = if self.playback_mode == PlaybackMode::Online
             && self.now_playing.as_ref().is_some_and(|np| np.playing)
@@ -4173,6 +4310,10 @@ impl App {
     }
 
     fn next_track(&mut self) {
+        if self.playback_mode == PlaybackMode::Controller {
+            self.send_controller_command(crate::api::ControllerCommand::Next);
+            return;
+        }
         if self.tracks.is_empty() {
             return;
         }
@@ -4239,6 +4380,10 @@ impl App {
     }
 
     fn prev_track(&mut self) {
+        if self.playback_mode == PlaybackMode::Controller {
+            self.send_controller_command(crate::api::ControllerCommand::Previous);
+            return;
+        }
         if self.tracks.is_empty() {
             return;
         }
@@ -4272,6 +4417,19 @@ impl App {
 
     /// Absolute seek to a position within the current track.
     fn seek_to(&mut self, position_ms: u64) {
+        if self.playback_mode == PlaybackMode::Controller {
+            let target = {
+                let Some(np) = &mut self.now_playing else {
+                    return;
+                };
+                np.position = Duration::from_millis(position_ms).min(np.track.duration);
+                np.position
+            };
+            self.status = format!("Seek to {:.0}s (controller)", target.as_secs_f64());
+            self.sync_lyric_cursor();
+            self.send_controller_command(crate::api::ControllerCommand::Seek(target));
+            return;
+        }
         let now = Instant::now();
         let (target, playing) = {
             let Some(np) = &self.now_playing else {
@@ -4326,6 +4484,11 @@ impl App {
             return;
         }
         np.volume = percent;
+        if self.playback_mode == PlaybackMode::Controller {
+            self.status = format!("Volume: {}% (controller)", percent);
+            self.send_controller_command(crate::api::ControllerCommand::Volume(percent));
+            return;
+        }
         if self.playback_mode == PlaybackMode::Offline {
             if let Some(player) = &self.offline_player {
                 player.set_volume(percent);
@@ -4348,6 +4511,15 @@ impl App {
 
     /// Route playback to the offline file when one exists, otherwise stream.
     fn play_track(&mut self, track: &Track, position: Duration) -> Result<()> {
+        if self.playback_mode == PlaybackMode::Controller {
+            // Never create a local player or rodio sink in controller mode: the
+            // active Spotify device remains the only thing producing audio.
+            self.send_controller_command(crate::api::ControllerCommand::StartUris(vec![
+                track.uri.clone(),
+            ]));
+            self.status = format!("Controlling playback: {}", track.title);
+            return Ok(());
+        }
         let volume = self.now_playing.as_ref().map_or(60, |np| np.volume);
         if let Some(entry) = self.downloads.get(&track.uri).cloned() {
             let path = self.downloads.audio_path(&entry);
@@ -6151,5 +6323,108 @@ mod tests {
         assert_eq!(config.eq.preset, crate::eq::EqPreset::Custom);
         assert!((config.eq.gains[1] - 6.0).abs() < f32::EPSILON);
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn stub_lyrics(app: &mut App) {
+        for track in &app.tracks {
+            app.lyrics.insert(
+                track.uri.clone(),
+                crate::lyrics::Lyrics {
+                    lines: Vec::new(),
+                    synced: true,
+                    source: "test".into(),
+                },
+            );
+        }
+    }
+
+    fn controller_state(track: Track) -> crate::api::ControllerPlayback {
+        crate::api::ControllerPlayback {
+            device_name: "Living Room".to_string(),
+            is_playing: true,
+            progress: Duration::from_secs(18),
+            track: Some(track),
+            volume: Some(42),
+            shuffle: true,
+            repeat: RepeatMode::All,
+        }
+    }
+
+    #[tokio::test]
+    async fn controller_state_mirrors_remote_device_without_local_audio() {
+        let mut app = test_app();
+        app.set_tracks(demo_tracks());
+        stub_lyrics(&mut app);
+        app.set_controller_mode();
+        assert_eq!(app.playback_mode, PlaybackMode::Controller);
+        assert!(app.player.is_none());
+        assert!(app.offline_player.is_none());
+
+        app.handle_action(Action::ControllerState {
+            result: Ok(Some(controller_state(app.tracks[2].clone()))),
+        })
+        .unwrap();
+
+        let np = app.now_playing.as_ref().unwrap();
+        assert_eq!(np.track.uri, "spotify:track:test2");
+        assert!(np.playing);
+        assert_eq!(np.position, Duration::from_secs(18));
+        assert_eq!(np.volume, 42);
+        assert!(app.shuffle);
+        assert_eq!(app.repeat, RepeatMode::All);
+        assert_eq!(app.status, "Playing on Living Room");
+        assert!(app.player.is_none());
+        assert!(app.offline_player.is_none());
+        assert!(app.position_anchor.is_none());
+
+        // Ticks must not extrapolate a local clock in controller mode.
+        app.handle_action(Action::Tick).unwrap();
+        assert_eq!(
+            app.now_playing.as_ref().unwrap().position,
+            Duration::from_secs(18)
+        );
+
+        app.handle_action(Action::ControllerState { result: Ok(None) })
+            .unwrap();
+        assert!(app.now_playing.is_none());
+        assert!(app.status.contains("no active Spotify session"));
+    }
+
+    #[tokio::test]
+    async fn controller_skip_controls_remote_session_without_changing_local_queue() {
+        let mut app = test_app();
+        app.set_tracks(demo_tracks());
+        app.set_controller_mode();
+        app.handle_action(Action::ControllerState {
+            result: Ok(Some(controller_state(app.tracks[0].clone()))),
+        })
+        .unwrap();
+
+        app.handle_action(Action::MprisNext).unwrap();
+        assert_eq!(app.list_state.selected(), Some(0));
+        assert_eq!(
+            app.now_playing.as_ref().unwrap().track.uri,
+            "spotify:track:test0"
+        );
+        assert!(app.player.is_none());
+    }
+
+    #[tokio::test]
+    async fn controller_selecting_a_track_keeps_playback_remote() {
+        let mut app = test_app();
+        app.set_tracks(demo_tracks());
+        stub_lyrics(&mut app);
+        app.set_controller_mode();
+        app.list_state.select(Some(3));
+
+        app.select_current();
+        assert_eq!(app.playback_mode, PlaybackMode::Controller);
+        assert!(app.player.is_none());
+        assert!(app.offline_player.is_none());
+        assert!(app.status.contains("Controlling playback"));
+        assert_eq!(
+            app.now_playing.as_ref().unwrap().track.uri,
+            "spotify:track:test3"
+        );
     }
 }

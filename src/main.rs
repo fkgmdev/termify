@@ -36,6 +36,10 @@ struct Cli {
     #[arg(long)]
     offline: bool,
 
+    /// Control an existing Spotify session via the Web API instead of playing audio locally.
+    #[arg(long)]
+    controller: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -207,19 +211,48 @@ async fn main() -> Result<()> {
         }
         None => {
             if cli.demo {
-                run_tui(None, None, &paths, &config, &eq, false, false).await?;
+                run_tui(None, None, &paths, &config, &eq, TuiMode::Demo).await?;
             } else if cli.offline {
-                run_tui(None, None, &paths, &config, &eq, false, true).await?;
+                run_tui(None, None, &paths, &config, &eq, TuiMode::Offline).await?;
             } else {
-                let spotify = auth::authenticated(&config, &paths, cli.relogin)
+                let spotify = if cli.controller {
+                    auth::authenticated_with_scopes(
+                        &config,
+                        &paths,
+                        cli.relogin,
+                        auth::CONTROLLER_SCOPES,
+                    )
                     .await
-                    .context("authenticating with Spotify Web API")?;
-                let access_token = auth::playback_access_token(&paths, cli.relogin)
-                    .await
-                    .context("authenticating for local playback")?;
+                    .context("authenticating with Spotify Web API for controller mode")?
+                } else {
+                    auth::authenticated(&config, &paths, cli.relogin)
+                        .await
+                        .context("authenticating with Spotify Web API")?
+                };
 
-                let player =
-                    match player::LocalPlayer::connect(&access_token, &config, &paths, &eq).await {
+                if cli.controller {
+                    run_tui(
+                        Some(spotify),
+                        None,
+                        &paths,
+                        &config,
+                        &eq,
+                        TuiMode::Controller,
+                    )
+                    .await?;
+                } else {
+                    let access_token = auth::playback_access_token(&paths, cli.relogin)
+                        .await
+                        .context("authenticating for local playback")?;
+
+                    let player = match player::LocalPlayer::connect(
+                        &access_token,
+                        &config,
+                        &paths,
+                        &eq,
+                    )
+                    .await
+                    {
                         Ok((p, events)) => Some((p, events)),
                         Err(err) => {
                             tracing::warn!("Local playback unavailable: {err}");
@@ -229,12 +262,21 @@ async fn main() -> Result<()> {
                             None
                         }
                     };
-                run_tui(Some(spotify), player, &paths, &config, &eq, false, false).await?;
+                    run_tui(Some(spotify), player, &paths, &config, &eq, TuiMode::Normal).await?;
+                }
             }
         }
     }
 
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TuiMode {
+    Normal,
+    Demo,
+    Offline,
+    Controller,
 }
 
 async fn run_tui(
@@ -246,8 +288,7 @@ async fn run_tui(
     paths: &config::Paths,
     config: &config::Config,
     eq: &eq::EqHandle,
-    demo: bool,
-    offline: bool,
+    mode: TuiMode,
 ) -> Result<()> {
     use crossterm::execute;
     use crossterm::terminal::{
@@ -330,18 +371,44 @@ async fn run_tui(
             discord_presence_available: false,
             eq: Some(eq.clone()),
             // Demo mode must not modify a real config with its sample state.
-            config_file: (!demo).then(|| paths.config_file.clone()),
+            config_file: (mode != TuiMode::Demo).then(|| paths.config_file.clone()),
         },
     );
     app.set_terminal_size(terminal_size.width, terminal_size.height);
 
+    let mut controller_task = None;
     if let Some(client) = spotify {
-        app.api_client = Some(std::sync::Arc::new(client));
-        app.status = "Signed in — loading your playlists...".to_string();
-        app.load_playlists();
-    } else if offline {
+        let client = std::sync::Arc::new(client);
+        app.api_client = Some(client.clone());
+        if mode == TuiMode::Controller {
+            app.set_controller_mode();
+            // Poll the active device's playback state so the UI (position,
+            // lyrics, artwork, volume, shuffle/repeat) mirrors the remote
+            // session instead of inventing a local clock.
+            let tx_controller = tx.clone();
+            controller_task = Some(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+                loop {
+                    ticker.tick().await;
+                    let result = api::controller_playback(&client)
+                        .await
+                        .map_err(|err| format!("{err:#}"));
+                    if tx_controller
+                        .send(ui::Action::ControllerState { result })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }));
+        } else {
+            app.status = "Signed in — loading your playlists...".to_string();
+            app.load_playlists();
+        }
+    } else if mode == TuiMode::Offline {
         app.set_offline_mode();
-    } else if demo {
+    } else if mode == TuiMode::Demo {
         app.load_demo();
     }
 
@@ -507,6 +574,9 @@ async fn run_tui(
     .await;
 
     event_task.abort();
+    if let Some(task) = controller_task {
+        task.abort();
+    }
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;

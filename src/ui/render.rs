@@ -1118,7 +1118,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 ("❚❚", YELLOW)
             };
-            Line::from(vec![
+            let mut spans = vec![
                 Span::styled(
                     format!("{icon} "),
                     Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
@@ -1129,7 +1129,14 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
                 ),
                 Span::styled("  —  ", Style::default().fg(DARK_GRAY)),
                 Span::styled(np.track.artist.clone(), Style::default().fg(GRAY)),
-            ])
+            ];
+            if app.playback_mode == super::app::PlaybackMode::Controller {
+                spans.push(Span::styled(
+                    "  [CONTROLLER]",
+                    Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+                ));
+            }
+            Line::from(spans)
         }
         None => Line::from(Span::styled(
             "No track selected",
@@ -1457,6 +1464,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
         Line::from("  ?           Toggle this help"),
         Line::from("  q / Ctrl-C  Quit"),
         Line::from(""),
+        Line::from(" --controller  Control an active Spotify device (no local audio)"),
         Line::from(Span::styled(
             " Press ? / Esc / Enter to close ",
             Style::default().fg(DARK_GRAY).italic(),
@@ -1633,6 +1641,32 @@ mod tests {
         terminal.draw(|frame| render(frame, &app)).unwrap();
         let text = buffer_text(&terminal);
         assert!(text.contains("Yes (inferred)"));
+    }
+
+    #[test]
+    fn controller_mode_badge_renders_in_footer() {
+        let (tx, _rx) = mpsc::channel(8);
+        let mut app = App::new(tx, Picker::halfblocks(), None);
+        app.art_enabled = false;
+        app.playback_mode = super::super::app::PlaybackMode::Controller;
+        app.now_playing = Some(super::super::app::NowPlaying {
+            track: Track {
+                title: "Remote Song".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                duration: std::time::Duration::from_secs(120),
+                uri: "spotify:track:remote".into(),
+                art_url: None,
+                added_by: None,
+            },
+            position: std::time::Duration::from_secs(10),
+            playing: true,
+            volume: 50,
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|frame| render(frame, &app)).unwrap();
+        assert!(buffer_text(&terminal).contains("[CONTROLLER]"));
     }
 
     #[test]

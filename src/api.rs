@@ -16,6 +16,7 @@ use rspotify::model::{
 use rspotify::prelude::*;
 use rspotify::{AuthCodePkceSpotify, ClientError};
 
+use crate::ui::app::RepeatMode;
 use crate::ui::{Album, Artist, Playlist, Track};
 
 /// Turn rspotify's error into an actionable message for the status bar.
@@ -741,6 +742,174 @@ pub async fn save_playlist(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Controller mode: read and drive playback on the user's active Spotify device.
+// No librespot session or local audio output is created.
+// ---------------------------------------------------------------------------
+
+/// Snapshot of the active Spotify device's playback state.
+#[derive(Debug, Clone)]
+pub struct ControllerPlayback {
+    pub device_name: String,
+    pub is_playing: bool,
+    pub progress: Duration,
+    pub track: Option<Track>,
+    pub volume: Option<u8>,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+}
+
+/// Playback commands issued by `--controller` mode. All of them target the
+/// currently active device (`device_id = None`).
+#[derive(Debug, Clone)]
+pub enum ControllerCommand {
+    StartUris(Vec<String>),
+    SetPlaying(bool),
+    Next,
+    Previous,
+    Seek(Duration),
+    Volume(u8),
+    Shuffle(bool),
+    Repeat(RepeatMode),
+}
+
+fn map_playback_error(err: ClientError) -> anyhow::Error {
+    let message = err.to_string();
+    if message.to_lowercase().contains("no active device") {
+        anyhow!("No active Spotify device — start playback on a Spotify device first")
+    } else {
+        map_spotify_error(err)
+    }
+}
+
+fn repeat_from_state(state: rspotify::model::RepeatState) -> RepeatMode {
+    match state {
+        rspotify::model::RepeatState::Off => RepeatMode::Off,
+        rspotify::model::RepeatState::Track => RepeatMode::One,
+        rspotify::model::RepeatState::Context => RepeatMode::All,
+    }
+}
+
+fn repeat_to_state(mode: RepeatMode) -> rspotify::model::RepeatState {
+    match mode {
+        RepeatMode::Off => rspotify::model::RepeatState::Off,
+        RepeatMode::All => rspotify::model::RepeatState::Context,
+        RepeatMode::One => rspotify::model::RepeatState::Track,
+    }
+}
+
+/// Fetch the playback state of the active device, or `Ok(None)` when Spotify
+/// reports no active session.
+pub async fn controller_playback(
+    client: &AuthCodePkceSpotify,
+) -> Result<Option<ControllerPlayback>> {
+    let state = client
+        .current_playback(None, None::<Vec<&rspotify::model::AdditionalType>>)
+        .await
+        .map_err(map_playback_error)
+        .context("reading playback state failed")?;
+    let Some(state) = state else {
+        return Ok(None);
+    };
+    Ok(Some(ControllerPlayback {
+        device_name: state.device.name,
+        is_playing: state.is_playing,
+        progress: state
+            .progress
+            .and_then(|duration| duration.to_std().ok())
+            .unwrap_or(Duration::ZERO),
+        track: state.item.as_ref().and_then(track_from_playable),
+        volume: state
+            .device
+            .volume_percent
+            .and_then(|v| u8::try_from(v).ok()),
+        shuffle: state.shuffle_state,
+        repeat: repeat_from_state(state.repeat_state),
+    }))
+}
+
+/// Send one playback control command to the active Spotify device.
+pub async fn controller_command(
+    client: &AuthCodePkceSpotify,
+    command: &ControllerCommand,
+) -> Result<()> {
+    match command {
+        ControllerCommand::StartUris(uris) => {
+            let ids = uris
+                .iter()
+                .map(|uri| playable_track_id(uri))
+                .collect::<Result<Vec<_>>>()?;
+            if ids.is_empty() {
+                return Ok(());
+            }
+            client
+                .start_uris_playback(ids, None, None, None)
+                .await
+                .map_err(map_playback_error)
+                .context("starting playback failed")?;
+        }
+        ControllerCommand::SetPlaying(true) => {
+            client
+                .resume_playback(None, None)
+                .await
+                .map_err(map_playback_error)
+                .context("resuming playback failed")?;
+        }
+        ControllerCommand::SetPlaying(false) => {
+            client
+                .pause_playback(None)
+                .await
+                .map_err(map_playback_error)
+                .context("pausing playback failed")?;
+        }
+        ControllerCommand::Next => {
+            client
+                .next_track(None)
+                .await
+                .map_err(map_playback_error)
+                .context("skipping to next track failed")?;
+        }
+        ControllerCommand::Previous => {
+            client
+                .previous_track(None)
+                .await
+                .map_err(map_playback_error)
+                .context("skipping to previous track failed")?;
+        }
+        ControllerCommand::Seek(position) => {
+            let position =
+                chrono::Duration::from_std(*position).context("seek position out of range")?;
+            client
+                .seek_track(position, None)
+                .await
+                .map_err(map_playback_error)
+                .context("seeking failed")?;
+        }
+        ControllerCommand::Volume(percent) => {
+            client
+                .volume((*percent).min(100), None)
+                .await
+                .map_err(map_playback_error)
+                .context("setting volume failed")?;
+        }
+        ControllerCommand::Shuffle(shuffle) => {
+            client
+                .shuffle(*shuffle, None)
+                .await
+                .map_err(map_playback_error)
+                .context("setting shuffle failed")?;
+        }
+        ControllerCommand::Repeat(repeat) => {
+            client
+                .repeat(repeat_to_state(*repeat), None)
+                .await
+                .map_err(map_playback_error)
+                .context("setting repeat mode failed")?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1025,5 +1194,18 @@ mod tests {
         assert_eq!(plan.add, uris(&["a"]));
         // The surviving copy is appended after b, so b moves to the end.
         assert_eq!(plan.moves, vec![(0, 1)]);
+    }
+
+    #[test]
+    fn controller_repeat_modes_round_trip() {
+        use rspotify::model::RepeatState;
+        for (state, mode) in [
+            (RepeatState::Off, RepeatMode::Off),
+            (RepeatState::Context, RepeatMode::All),
+            (RepeatState::Track, RepeatMode::One),
+        ] {
+            assert_eq!(repeat_from_state(state), mode);
+            assert_eq!(repeat_to_state(mode), state);
+        }
     }
 }

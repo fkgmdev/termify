@@ -31,6 +31,9 @@ const WEB_SCOPES: &[&str] = &[
     "playlist-modify-private",
     "playlist-modify-public",
 ];
+/// Extra Web API scopes needed only by `--controller` mode to read and control
+/// playback on the user's active Spotify device.
+pub const CONTROLLER_SCOPES: &[&str] = &["user-read-playback-state", "user-modify-playback-state"];
 const PLAYBACK_SCOPES: &str = "streaming";
 
 /// Persist a token with owner-only permissions. The whole token is rewritten
@@ -158,10 +161,15 @@ fn web_credentials(config: &Config) -> Credentials {
     Credentials::new_pkce(&config.client_id)
 }
 
-fn web_oauth(config: &Config) -> OAuth {
+fn web_oauth(config: &Config, extra_scopes: &[&str]) -> OAuth {
+    let scopes: HashSet<String> = WEB_SCOPES
+        .iter()
+        .chain(extra_scopes.iter())
+        .map(|scope| (*scope).to_string())
+        .collect();
     OAuth {
         redirect_uri: config.redirect_uri.clone(),
-        scopes: scope_set(WEB_SCOPES),
+        scopes,
         ..Default::default()
     }
 }
@@ -173,12 +181,25 @@ pub async fn authenticated(
     paths: &Paths,
     force_login: bool,
 ) -> Result<AuthCodePkceSpotify> {
+    authenticated_with_scopes(config, paths, force_login, &[]).await
+}
+
+/// Like `authenticated`, but also require `extra_scopes` (used by controller
+/// mode). A token obtained with extra scopes still satisfies normal mode, so
+/// switching back does not force another login.
+pub async fn authenticated_with_scopes(
+    config: &Config,
+    paths: &Paths,
+    force_login: bool,
+    extra_scopes: &[&str],
+) -> Result<AuthCodePkceSpotify> {
+    let oauth = web_oauth(config, extra_scopes);
     if !force_login && paths.token_file.exists() {
         if let Some(client) = client_from_cache(
             &paths.token_file,
             web_credentials(config),
-            web_oauth(config),
-            &scope_set(WEB_SCOPES),
+            oauth.clone(),
+            &oauth.scopes,
         )
         .await?
         {
@@ -186,11 +207,11 @@ pub async fn authenticated(
         }
         println!("Re-authorizing with Spotify...");
     }
-    web_login(config, paths).await
+    web_login(config, paths, oauth).await
 }
 
-async fn web_login(config: &Config, paths: &Paths) -> Result<AuthCodePkceSpotify> {
-    let mut client = AuthCodePkceSpotify::new(web_credentials(config), web_oauth(config));
+async fn web_login(config: &Config, paths: &Paths, oauth: OAuth) -> Result<AuthCodePkceSpotify> {
+    let mut client = AuthCodePkceSpotify::new(web_credentials(config), oauth);
     let authorize_url = client.get_authorize_url(None)?;
 
     let redirect = Url::parse(&config.redirect_uri)

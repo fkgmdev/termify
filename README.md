@@ -147,6 +147,7 @@ Spotify devices (see [Spotify stats and other devices](#spotify-stats-and-other-
 termify                 # launch the TUI (requires auth first)
 termify --demo          # TUI with sample data, no credentials needed
 termify --offline       # play only downloaded tracks, no login or network
+termify --controller    # control an already playing Spotify session (no local audio)
 termify auth            # force a fresh Web API login (reuse playback token)
 termify search <query> [--kind track|album|artist]  # search the catalog
 termify play <uri>      # smoke test: play one track locally until Ctrl-C
@@ -319,6 +320,26 @@ lyrics, translations and cover art for downloaded tracks are loaded from disk;
 tracks without saved copies fall back to text placeholders. API browsing stays
 unavailable without a login; desktop media controls continue to work with the
 local player.
+
+## Controller mode
+
+`termify --controller` starts the TUI without a librespot session or local audio
+backend. It uses the Spotify Web API to read and control playback on whichever
+Spotify device is already active (desktop app, phone, Web Player, etc.), so the
+music keeps playing on that device instead of through termify.
+
+On first launch in this mode, termify asks for two extra scopes
+(`user-read-playback-state` and `user-modify-playback-state`); an existing
+Web API token without them triggers a one-time re-authorization. The resulting
+token also works in normal local-playback mode.
+
+Playback state (track, position, volume, shuffle and repeat) is polled from the
+active device every second and shown in the footer with a `[CONTROLLER]` badge.
+`Space`, `n`/`p`, `←`/`→`, `+`/`-`, `s`, `r` and selecting a track all send
+commands to that device; `n`/`p` skip in the remote session rather than stepping
+through the local track list. If no device is active, start playback on a
+Spotify device first. Local playback, offline file playback and downloading are
+disabled in this mode.
 
 ## Albums and artists
 
